@@ -1,5 +1,9 @@
 ---
 name: novel-anti-ai-polish
+slug: novel-anti-ai-polish
+displayName: 中文网文去AI味精修与量化体检
+version: 17.2.1
+tags: [小说, 网文, 去AI, 朱雀, 精修, 墨灵]
 description: 中文网文去 AI 味精修与量化体检（通用开源极速版 v17）：融合 650 部前 LLM 经典网文统计语言模型、零依赖毫秒级 Python 一体化清洗/体检/保真核对脚本与 8 大题材内联锚点，3~4 步一次到位深改。当用户要求去掉小说章节 AI 味、把正文改得像真人网文、降低朱雀等 AI 检测率、批量排查多章 AI 风险，或根据 AI 检测报告（PDF/截图）定点精修标黄/标红段落时使用。
 ---
 

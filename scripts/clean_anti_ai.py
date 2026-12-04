@@ -206,9 +206,13 @@ def clean_text(
     normalized = text.replace("\r\n", "\n").replace("\r", "\n")
     raw_lines = normalized.split("\n")
     cleaned: List[str] = []
+    cleaned_body: List[str] = []
     changed = 0
 
     for orig in raw_lines:
+        stripped_ascii_ws = orig.lstrip(" \t")
+        fw_len = len(stripped_ascii_ws) - len(stripped_ascii_ws.lstrip("\u3000"))
+        lead_fw = "\u3000" * fw_len
         trimmed = orig.strip()
         if not trimmed:
             continue
@@ -232,10 +236,11 @@ def clean_text(
         if len(parts) > 1 or nl != trimmed:
             changed += 1
         for p in parts:
-            if is_near_adjacent_duplicate(cleaned, p):
+            if is_near_adjacent_duplicate(cleaned_body, p):
                 changed += 1
             else:
-                cleaned.append(p)
+                cleaned_body.append(p)
+                cleaned.append(lead_fw + p)
     return "\n\n".join(cleaned) + ("\n" if cleaned else ""), changed
 
 
