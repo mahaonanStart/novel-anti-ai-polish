@@ -69,38 +69,78 @@ def main() -> None:
     ap.add_argument("--with-fewshot", action="store_true", help="需要 FULL_REWRITE 时直接内联匹配题材 1 节样例")
     args = ap.parse_args()
 
-    if args.path != "-" and not os.path.exists(args.path):
-        print(json.dumps({"error": f"文件不存在: {args.path}"}, ensure_ascii=False))
+    valid_profiles = ["auto"] + list(caa.PROFILES.keys()) + list(caa.PROFILE_ALIASES.keys())
+    if args.profile not in valid_profiles:
+        print(
+            json.dumps(
+                {
+                    "error": f"未知文风档案: {args.profile}",
+                    "valid_profiles": ["auto"] + list(caa.PROFILES.keys()),
+                },
+                ensure_ascii=False,
+            )
+        )
         sys.exit(1)
+
+    if args.path != "-":
+        if not os.path.exists(args.path):
+            print(json.dumps({"error": f"文件不存在: {args.path}"}, ensure_ascii=False))
+            sys.exit(1)
+        if os.path.isdir(args.path):
+            print(
+                json.dumps(
+                    {
+                        "error": f"路径是目录而非单个文件: {args.path}；整书/目录批量体检请改用 check_anti_ai.py <目录> --compact 或 --json"
+                    },
+                    ensure_ascii=False,
+                )
+            )
+            sys.exit(1)
 
     cleaned_changes = 0
     src_enc = "utf-8"
     cur_text_cached = None
-    if args.clean_in_place and args.path != "-":
-        raw, src_enc = read_text_auto(args.path)
-        cleaned, cleaned_changes = clean_text(raw, strip_brackets=False)
-        write_text_utf8(args.path, cleaned)
-        cur_text_cached = cleaned
+    try:
+        if args.clean_in_place and args.path != "-":
+            raw, src_enc = read_text_auto(args.path)
+            cleaned, cleaned_changes = clean_text(raw, strip_brackets=False)
+            write_text_utf8(args.path, cleaned)
+            cur_text_cached = cleaned
 
-    if args.path == "-":
-        cur_text_cached, src_enc = read_text_auto("-")
-        r = caa.analyze_text(cur_text_cached, label="<stdin>", profile_name=args.profile, quiet=True, mode="fast")
-        if r is not None and src_enc != "utf-8":
-            r["source_encoding"] = src_enc
-    else:
-        r = caa.analyze_file(args.path, args.profile, quiet=True, mode="fast")
-        if r is not None and args.clean_in_place and src_enc != "utf-8":
-            r["source_encoding"] = src_enc
+        if args.path == "-":
+            cur_text_cached, src_enc = read_text_auto("-")
+            r = caa.analyze_text(cur_text_cached, label="<stdin>", profile_name=args.profile, quiet=True, mode="fast")
+            if r is not None and src_enc != "utf-8":
+                r["source_encoding"] = src_enc
+        else:
+            r = caa.analyze_file(args.path, args.profile, quiet=True, mode="fast")
+            if r is not None and args.clean_in_place and src_enc != "utf-8":
+                r["source_encoding"] = src_enc
+    except OSError as e:
+        print(
+            json.dumps(
+                {"error": f"文件读写失败（可能为只读或正被 Word/WPS/编辑器占用）: {args.path} ({e})"},
+                ensure_ascii=False,
+            )
+        )
+        sys.exit(1)
     if r is None:
         print(json.dumps({"error": "文本过短（不足10字），无法体检"}, ensure_ascii=False))
         return
 
     fid = None
-    if args.orig and os.path.exists(args.orig):
-        orig_text, _ = read_text_auto(args.orig)
-        if cur_text_cached is None:
-            cur_text_cached, _ = read_text_auto(args.path)
-        fid = caa.compare_with_orig(orig_text, cur_text_cached)
+    if args.orig:
+        if not os.path.exists(args.orig) or os.path.isdir(args.orig):
+            print(json.dumps({"error": f"原稿路径无效或为目录: {args.orig}"}, ensure_ascii=False))
+            sys.exit(1)
+        try:
+            orig_text, _ = read_text_auto(args.orig)
+            if cur_text_cached is None:
+                cur_text_cached, _ = read_text_auto(args.path)
+            fid = caa.compare_with_orig(orig_text, cur_text_cached)
+        except OSError as e:
+            print(json.dumps({"error": f"原稿读取失败: {args.orig} ({e})"}, ensure_ascii=False))
+            sys.exit(1)
 
     bad_ratio = (r["bad_win_cnt"] / r["total_win"]) if r["total_win"] else 0.0
     sk = r.get("skeleton650") or {}

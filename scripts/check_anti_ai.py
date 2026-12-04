@@ -10,6 +10,8 @@
      现代 LLM 伪口癖、口癖刷分过载（防 Goodhart）以及连续【】系统公文框；
    - 输出每滑窗风险值 pred ∈ [0, 1]、分诊结论（PASS / LOCAL_EDIT / FULL_REWRITE）与定点修改处方。
 """
+from __future__ import annotations
+
 import argparse
 import concurrent.futures
 import gzip
@@ -253,7 +255,7 @@ PROFILES = {
     },
 }
 
-# Backwards-compatible alias
+# Backwards-compatible & Chinese aliases
 PROFILE_ALIASES = {
     "urban": "urban_realism",
     "system": "scifi_system",
@@ -264,6 +266,21 @@ PROFILE_ALIASES = {
     "romance": "romance_literary",
     "literary": "romance_literary",
     "comedy": "comedy_meta",
+    "仙侠": "xianxia",
+    "玄幻": "xuanhuan",
+    "都市": "urban_realism",
+    "现实": "urban_realism",
+    "科幻": "scifi_system",
+    "系统": "scifi_system",
+    "悬疑": "mystery_fantasy",
+    "奇幻": "mystery_fantasy",
+    "历史": "history_wuxia",
+    "武侠": "history_wuxia",
+    "言情": "romance_literary",
+    "文学": "romance_literary",
+    "轻喜剧": "comedy_meta",
+    "轻松": "comedy_meta",
+    "搞笑": "comedy_meta",
 }
 
 _GENRE_HINTS = [
@@ -1121,45 +1138,207 @@ def build_patch_prescription(r: dict) -> list:
     return tips[:4]
 
 
-def main():
-    configure_stdio_utf8()
-    parser = argparse.ArgumentParser(description="通用中文网文去 AI 味 650 本经典体检与 0-Token 预处理引擎")
-    parser.add_argument("paths", nargs="+", help="待检文件、目录或 -（标准输入）")
-    parser.add_argument("--profile", default="auto", choices=["auto"] + list(PROFILES.keys()) + list(PROFILE_ALIASES.keys()), help="题材文风档案（默认 auto 自动识别）")
-    parser.add_argument("--mode", default="fast", choices=["fast", "strict"], help="fast=极速实用模式(默认); strict=严格全检模式")
-    parser.add_argument("--json", action="store_true", help="输出结构化 JSON")
-    parser.add_argument("--compact", action="store_true", help="极简低 Token 分诊模式（供 Agent 自动循环调用）")
-    parser.add_argument("--with-snippets", action="store_true", help="配合 --compact 一次性附带全部报红窗口原文行（最多6窗/32行），省掉回读与逐窗拉扯")
-    parser.add_argument("--with-fewshot", action="store_true", help="配合 --compact 在需要 FULL_REWRITE 时直接内联对应题材 1 节 650 本书样例，省掉一次读文件轮次")
-    parser.add_argument("--orig", help="可选：传入未精修原稿路径，同步核对字数/数字/高频专名留存率与改写深度，严防曲解与漏设定")
-    parser.add_argument("--clean-in-place", action="store_true", help="体检前就地执行 0-Token 无损排版清洗与边界去重（一命令合一，省一次调用）")
-    args = parser.parse_args()
+def _natural_sort_key(path_str: str):
+    return [int(tok) if tok.isdigit() else tok.lower() for tok in re.split(r"(\d+)", path_str)]
 
-    orig_text = None
-    if args.orig and os.path.exists(args.orig):
-        orig_text, _ = read_text_auto(args.orig)
 
+def _collect_input_files(paths: list[str]) -> list[str]:
+    """支持单文件、- 标准输入以及递归目录扫描（自动跳过隐藏目录与 __pycache__，按自然序排列）。"""
     files = []
-    for p in args.paths:
+    seen = set()
+    for p in paths:
         if p == "-":
             files.append("-")
         elif os.path.isdir(p):
-            for fn in sorted(os.listdir(p)):
-                if fn.endswith((".txt", ".md")):
-                    files.append(os.path.join(p, fn))
+            found = []
+            for root, dirs, fns in os.walk(p):
+                dirs[:] = sorted(
+                    [d for d in dirs if not d.startswith(".") and d != "__pycache__"],
+                    key=_natural_sort_key,
+                )
+                for fn in sorted(fns, key=_natural_sort_key):
+                    if not fn.startswith(".") and fn.lower().endswith((".txt", ".md")):
+                        found.append(os.path.join(root, fn))
+            for fp in found:
+                key = os.path.abspath(fp)
+                if key not in seen:
+                    seen.add(key)
+                    files.append(fp)
         elif os.path.exists(p):
-            files.append(p)
+            key = os.path.abspath(p)
+            if key not in seen:
+                seen.add(key)
+                files.append(p)
+    return files
 
+
+def _build_compact_item(
+    r: dict,
+    filepath: str,
+    mode: str,
+    cleaned_changes: int | None = None,
+    fid: dict | None = None,
+    with_snippets: bool = False,
+    with_fewshot: bool = False,
+) -> dict:
+    bad_ratio = (r["bad_win_cnt"] / r["total_win"]) if r["total_win"] else 0.0
+    sk = r.get("skeleton650") or {}
+    is_short = bool(r.get("short_text_mode"))
+    p0_fails = []
+    if r["bad_win_cnt"] > 0:
+        p0_fails.append(f"存在{r['bad_win_cnt']}个高风险滑窗")
+    for ow in sk.get("overpolish_warns", []):
+        if is_short and ow.startswith("电报体"):
+            continue
+        p0_fails.append(ow)
+    if fid:
+        for fw in fid.get("fidelity_warnings", []):
+            p0_fails.append(fw)
+        if fid.get("overlap_4g", 0.0) > 0.48 and not any("重合过高" in w for w in p0_fails):
+            p0_fails.append(f"4-gram重合偏高({fid['overlap_4g']:.2f}>0.48，脱壳偏浅，建议重排句式骨架)")
+    if not is_short and r["q_ratio"] >= 10.0 and sk.get("tags650_k", 0) < 1.8:
+        p0_fails.append(f"650对话标签偏少={sk['tags650_k']}/k<1.8")
+    if not is_short and sk.get("glue650_k", 0) < 5.5:
+        p0_fails.append(f"650粘合词偏少={sk['glue650_k']}/k<5.5")
+    if not is_short and sk.get("le_end_k", 0) > 5.0:
+        p0_fails.append(f"句尾了。过密={sk['le_end_k']}/k>5.0")
+    if sk.get("tells_k", 0) > 4.5 and (not is_short or sk.get("tells_k", 0) > 12.0):
+        p0_fails.append(f"现代LLM腔={sk['tells_k']}/k>4.5")
+    if sk.get("bracket_boxes", 0) >= 4:
+        p0_fails.append(f"连片【】框={sk['bracket_boxes']}处>=4")
+    if sk.get("crutch_spam"):
+        p0_fails.append(f"口癖刷分={sk['crutch_spam']}")
+    for gf in r["global_fails"]:
+        if gf.startswith(("毒词=", "起手=")):
+            p0_fails.append(gf)
+    for sw in r["style_warnings"]:
+        if sw.startswith(("乒乓", "同句复读")):
+            p0_fails.append(sw)
+
+    skip_prefix = ("650对话标签", "650粘合词", "句尾了。", "现代LLM腔", "连片【】", "口癖刷分", "电报体", "垫字", "生硬文言", "润色病句")
+    p1_deep_tips = [] if is_short else [gf for gf in r["global_fails"] if gf not in p0_fails and not gf.startswith(skip_prefix)]
+    p0_pass = len(p0_fails) == 0
+
+    if p0_pass:
+        triage = "PASS"
+    elif r["bad_win_cnt"] == 0 or (bad_ratio <= 0.35 and len(p0_fails) <= 4):
+        triage = "LOCAL_EDIT"
+    else:
+        triage = "FULL_REWRITE"
+
+    out_c = {
+        "file": filepath,
+        "p0_pass": p0_pass,
+        "strict_all_pass": r["all_pass"],
+        "profile": r["profile"],
+        "mode": mode,
+        "triage": triage,
+        "ms": r["elapsed_ms"],
+        "chars": r["n"],
+        "avg_p": r["avg_p"],
+        "ttr": r["ttr"],
+        "q_ratio": r["q_ratio"],
+        "avg_pred": r["avg_pred"],
+        "max_pred": r["max_pred"],
+        "safe_win": f"{r['total_win'] - r['bad_win_cnt']}/{r['total_win']}",
+        "skeleton650": r["skeleton650"],
+        "p0_fails": p0_fails,
+        "p1_deep_tips": p1_deep_tips[:6],
+        "style_warnings": r["style_warnings"],
+        "bad_windows": sorted(r["bad_windows"], key=lambda x: x.get("pred", 0), reverse=True)[:6],
+    }
+    if r.get("source_encoding"):
+        out_c["source_encoding"] = r["source_encoding"]
+    if is_short:
+        out_c["short_text_mode"] = True
+        out_c["short_text_note"] = r.get("short_text_note", "")
+    if cleaned_changes is not None:
+        out_c["cleaned_changes"] = cleaned_changes
+    if fid is not None:
+        out_c["fidelity"] = fid
+    if not p0_pass or p1_deep_tips:
+        out_c["prescription"] = build_patch_prescription(r)
+    if with_snippets and r["bad_windows"]:
+        out_c["snippets"] = collect_bad_snippets(filepath, r["bad_windows"])
+    if with_fewshot and triage == "FULL_REWRITE":
+        fs = load_genre_fewshot(r["profile"])
+        if fs:
+            out_c["fewshot"] = fs
+    return out_c
+
+
+def _analyze_file_safe(filepath: str, profile_name: str = "auto", quiet: bool = True, mode: str = "fast"):
+    try:
+        return analyze_file(filepath, profile_name, quiet, mode), None
+    except OSError as e:
+        return None, f"{filepath}: 读取失败（可能无权限或被占用: {e}）"
+
+
+def main():
+    configure_stdio_utf8()
+    parser = argparse.ArgumentParser(description="通用中文网文去 AI 味 650 本经典体检与 0-Token 预处理引擎")
+    parser.add_argument("paths", nargs="+", help="待检文件、目录（自动递归子目录）或 -（标准输入）")
+    parser.add_argument("--profile", default="auto", choices=["auto"] + list(PROFILES.keys()) + list(PROFILE_ALIASES.keys()), help="题材文风档案（默认 auto 自动识别）")
+    parser.add_argument("--mode", default="fast", choices=["fast", "strict"], help="fast=极速实用模式(默认); strict=严格全检模式")
+    parser.add_argument("--json", action="store_true", help="输出结构化 JSON")
+    parser.add_argument("--compact", action="store_true", help="极简低 Token 分诊模式（单章输出 JSON 对象，多章/目录输出 JSON 批报告）")
+    parser.add_argument("--with-snippets", action="store_true", help="配合 --compact 一次性附带全部报红窗口原文行（最多6窗/32行），省掉回读与逐窗拉扯")
+    parser.add_argument("--with-fewshot", action="store_true", help="配合 --compact 在需要 FULL_REWRITE 时直接内联对应题材 1 节 650 本书样例，省掉一次读文件轮次")
+    parser.add_argument("--orig", help="可选：传入未精修原稿路径，同步核对字数/数字/高频专名留存率与改写深度，严防曲解与漏设定")
+    parser.add_argument("--clean-in-place", action="store_true", help="体检前就地执行 0-Token 无损排版清洗与边界去重（支持单文件与多文件/目录）")
+    args = parser.parse_args()
+
+    orig_text = None
+    if args.orig:
+        if not os.path.exists(args.orig) or os.path.isdir(args.orig):
+            msg = f"原稿路径无效或为目录: {args.orig}"
+            if args.compact or args.json:
+                print(json.dumps({"error": msg}, ensure_ascii=False))
+            else:
+                print(msg, file=sys.stderr)
+            sys.exit(1)
+        try:
+            orig_text, _ = read_text_auto(args.orig)
+        except OSError as e:
+            msg = f"无法读取原稿 {args.orig}: {e}"
+            if args.compact or args.json:
+                print(json.dumps({"error": msg}, ensure_ascii=False))
+            else:
+                print(msg, file=sys.stderr)
+            sys.exit(1)
+
+    files = _collect_input_files(args.paths)
     if not files:
-        print("未找到任何待检文本文件", file=sys.stderr)
+        msg = "未找到任何待检文本文件（支持 .txt / .md 及子目录递归扫描）"
+        if args.compact or args.json:
+            print(json.dumps({"error": msg}, ensure_ascii=False))
+        else:
+            print(msg, file=sys.stderr)
         sys.exit(1)
 
-    cleaned_changes = 0
-    if len(files) == 1 and args.clean_in_place and files[0] != "-":
-        cleaned_changes = clean_file_in_place(files[0])
+    cleaned_map: dict[str, int] = {}
+    io_errors: list[str] = []
+    if args.clean_in_place:
+        for fp in files:
+            if fp == "-":
+                continue
+            try:
+                cleaned_map[fp] = clean_file_in_place(fp)
+            except OSError as e:
+                err_msg = f"无法写入文件（可能为只读或正被 Word/WPS/编辑器占用）: {fp} ({e})"
+                if len(files) == 1:
+                    if args.compact or args.json:
+                        print(json.dumps({"error": err_msg}, ensure_ascii=False))
+                    else:
+                        print(err_msg, file=sys.stderr)
+                    sys.exit(1)
+                io_errors.append(err_msg)
 
     if len(files) == 1 and args.compact:
-        r = analyze_file(files[0], args.profile, quiet=True, mode=args.mode)
+        r, err = _analyze_file_safe(files[0], args.profile, quiet=True, mode=args.mode)
+        if err:
+            print(json.dumps({"error": err}, ensure_ascii=False))
+            sys.exit(1)
         if r is None:
             print(json.dumps({"error": "文本过短（不足10字），无法体检"}, ensure_ascii=False))
             return
@@ -1167,86 +1346,23 @@ def main():
         if orig_text is not None and files[0] != "-":
             cur_t, _ = read_text_auto(files[0])
             fid = compare_with_orig(orig_text, cur_t)
-
-        bad_ratio = (r["bad_win_cnt"] / r["total_win"]) if r["total_win"] else 0.0
-        sk = r.get("skeleton650") or {}
-        # v17 分层门禁：区分 P0 高杠杆阻断项 vs P1 进阶深磨项，彻底消除“16条全AND打地鼠空转”
-        p0_fails = []
-        if r["bad_win_cnt"] > 0:
-            p0_fails.append(f"存在{r['bad_win_cnt']}个高风险滑窗")
-        for ow in sk.get("overpolish_warns", []):
-            p0_fails.append(ow)
-        if fid:
-            for fw in fid.get("fidelity_warnings", []):
-                p0_fails.append(fw)
-            if fid.get("overlap_4g", 0.0) > 0.48 and not any("重合过高" in w for w in p0_fails):
-                p0_fails.append(f"4-gram重合偏高({fid['overlap_4g']:.2f}>0.48，脱壳偏浅，建议重排句式骨架)")
-        if r["q_ratio"] >= 10.0 and sk.get("tags650_k", 0) < 1.8:
-            p0_fails.append(f"650对话标签偏少={sk['tags650_k']}/k<1.8")
-        if sk.get("glue650_k", 0) < 5.5:
-            p0_fails.append(f"650粘合词偏少={sk['glue650_k']}/k<5.5")
-        if sk.get("le_end_k", 0) > 5.0:
-            p0_fails.append(f"句尾了。过密={sk['le_end_k']}/k>5.0")
-        if sk.get("tells_k", 0) > 4.5:
-            p0_fails.append(f"现代LLM腔={sk['tells_k']}/k>4.5")
-        if sk.get("bracket_boxes", 0) >= 4:
-            p0_fails.append(f"连片【】框={sk['bracket_boxes']}处>=4")
-        if sk.get("crutch_spam"):
-            p0_fails.append(f"口癖刷分={sk['crutch_spam']}")
-        for gf in r["global_fails"]:
-            if gf.startswith(("毒词=", "起手=")):
-                p0_fails.append(gf)
-        for sw in r["style_warnings"]:
-            if sw.startswith(("乒乓", "同句复读")):
-                p0_fails.append(sw)
-
-        p1_deep_tips = [gf for gf in r["global_fails"] if gf not in p0_fails and not gf.startswith(("650对话标签", "650粘合词", "句尾了。", "现代LLM腔", "连片【】", "口癖刷分", "电报体", "垫字", "生硬文言", "润色病句"))]
-        p0_pass = len(p0_fails) == 0
-
-        if p0_pass:
-            triage = "PASS"
-        elif r["bad_win_cnt"] == 0 or (bad_ratio <= 0.35 and len(p0_fails) <= 4):
-            triage = "LOCAL_EDIT"
-        else:
-            triage = "FULL_REWRITE"
-
-        out_c = {
-            "p0_pass": p0_pass,
-            "strict_all_pass": r["all_pass"],
-            "profile": r["profile"],
-            "mode": args.mode,
-            "triage": triage,
-            "ms": r["elapsed_ms"],
-            "chars": r["n"],
-            "avg_p": r["avg_p"],
-            "ttr": r["ttr"],
-            "q_ratio": r["q_ratio"],
-            "avg_pred": r["avg_pred"],
-            "max_pred": r["max_pred"],
-            "safe_win": f"{r['total_win'] - r['bad_win_cnt']}/{r['total_win']}",
-            "skeleton650": r["skeleton650"],
-            "p0_fails": p0_fails,
-            "p1_deep_tips": p1_deep_tips[:6],
-            "style_warnings": r["style_warnings"],
-            "bad_windows": sorted(r["bad_windows"], key=lambda x: x.get("pred", 0), reverse=True)[:6],
-        }
-        if args.clean_in_place:
-            out_c["cleaned_changes"] = cleaned_changes
-        if fid is not None:
-            out_c["fidelity"] = fid
-        if not p0_pass or p1_deep_tips:
-            out_c["prescription"] = build_patch_prescription(r)
-        if args.with_snippets and r["bad_windows"]:
-            out_c["snippets"] = collect_bad_snippets(files[0], r["bad_windows"])
-        if args.with_fewshot and triage == "FULL_REWRITE":
-            fs = load_genre_fewshot(r["profile"])
-            if fs:
-                out_c["fewshot"] = fs
+        out_c = _build_compact_item(
+            r,
+            files[0],
+            args.mode,
+            cleaned_changes=cleaned_map.get(files[0]) if args.clean_in_place else None,
+            fid=fid,
+            with_snippets=args.with_snippets,
+            with_fewshot=args.with_fewshot,
+        )
         print(json.dumps(out_c, ensure_ascii=False))
         return
 
     if len(files) == 1 and not args.json:
-        r = analyze_file(files[0], args.profile, quiet=False, mode=args.mode)
+        r, err = _analyze_file_safe(files[0], args.profile, quiet=False, mode=args.mode)
+        if err:
+            print(err, file=sys.stderr)
+            sys.exit(1)
         if r is None:
             print("文本过短（不足10字），无法体检", file=sys.stderr)
         elif orig_text is not None and files[0] != "-":
@@ -1265,25 +1381,72 @@ def main():
                 print("   - ✅ 保真度良好（字数、数字、专名留存与改写深度均在健康区间）")
         return
 
+    out = []
+    skipped_short = []
     if len(files) == 1 or "-" in files:
-        out = [r for fp in files if (r := analyze_file(fp, args.profile, True, args.mode)) is not None]
+        for fp in files:
+            r, err = _analyze_file_safe(fp, args.profile, True, args.mode)
+            if err:
+                io_errors.append(err)
+            elif r is None:
+                skipped_short.append(fp)
+            else:
+                out.append(r)
     else:
         with concurrent.futures.ProcessPoolExecutor(max_workers=min(len(files), os.cpu_count() or 4)) as ex:
-            futs = [ex.submit(analyze_file, fp, args.profile, True, args.mode) for fp in files]
-            out = [f.result() for f in futs if f.result() is not None]
+            futs = [(fp, ex.submit(_analyze_file_safe, fp, args.profile, True, args.mode)) for fp in files]
+            for fp, f in futs:
+                r, err = f.result()
+                if err:
+                    io_errors.append(err)
+                elif r is None:
+                    skipped_short.append(fp)
+                else:
+                    out.append(r)
+
+    if args.compact:
+        items = [
+            _build_compact_item(
+                r,
+                r["file"],
+                args.mode,
+                cleaned_changes=cleaned_map.get(r["file"]) if args.clean_in_place else None,
+                with_snippets=args.with_snippets,
+                with_fewshot=args.with_fewshot,
+            )
+            for r in out
+        ]
+        items.sort(key=lambda x: (-x["avg_pred"], -x["max_pred"]))
+        payload = {
+            "total_files": len(files),
+            "analyzed": len(items),
+            "skipped_short": skipped_short,
+            "errors": io_errors,
+            "files": items,
+        }
+        print(json.dumps(payload, ensure_ascii=False))
+        return
 
     if args.json:
         print(json.dumps(out, ensure_ascii=False, indent=2))
-    else:
-        print(f"{'文件':26s} {'题材':15s} {'耗时':>6s} {'段均':>4s} {'TTR':>5s} {'650标':>5s} {'650粘':>5s} {'安全窗':>6s} {'判定'}")
-        for r in out:
-            sk = r.get("skeleton650") or {}
-            st = "🎉 PASS" if r["all_pass"] else "🔧 TUNE"
-            print(
-                f"{os.path.basename(r['file'])[:26]:26s} {r['profile']:15s} {r['elapsed_ms']:5.1f}ms "
-                f"{r['avg_p']:4.1f} {r['ttr']:4.1f}% {sk.get('tags650_k', 0):5.1f} {sk.get('glue650_k', 0):5.1f} "
-                f"{r['total_win']-r['bad_win_cnt']:2d}/{r['total_win']:<3d} {st}"
-            )
+        return
+
+    print(f"{'文件':34s} {'题材':15s} {'耗时':>6s} {'段均':>4s} {'TTR':>5s} {'650标':>5s} {'650粘':>5s} {'安全窗':>6s} {'判定'}")
+    for r in out:
+        sk = r.get("skeleton650") or {}
+        st = "🎉 PASS" if r["all_pass"] else "🔧 TUNE"
+        rel = os.path.relpath(r["file"]) if os.path.exists(r["file"]) else r["file"]
+        label = rel[-34:] if len(rel) > 34 else rel
+        print(
+            f"{label:34s} {r['profile']:15s} {r['elapsed_ms']:5.1f}ms "
+            f"{r['avg_p']:4.1f} {r['ttr']:4.1f}% {sk.get('tags650_k', 0):5.1f} {sk.get('glue650_k', 0):5.1f} "
+            f"{r['total_win']-r['bad_win_cnt']:2d}/{r['total_win']:<3d} {st}"
+        )
+    if skipped_short:
+        print(f"\n⚠️ 已跳过 {len(skipped_short)} 个不足 10 字的空/极短文件", file=sys.stderr)
+    if io_errors:
+        for e in io_errors:
+            print(f"❌ {e}", file=sys.stderr)
 
 
 if __name__ == "__main__":

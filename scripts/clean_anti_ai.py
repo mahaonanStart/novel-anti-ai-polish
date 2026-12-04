@@ -9,7 +9,10 @@
 4. 仅安全拆解真正影响阅读的超长砖墙段（默认 >120 字，可通过 --split-limit 调整），100% 保证引号配对、零丢剧情词、绝不把正常段落切碎；
 5. 自动消除分块改写边界偶发的相邻重复段与尾句重叠块（[A, B, A, B] / [X。A, B, A, B]），保留短象声叠句。
 """
+from __future__ import annotations
+
 import argparse
+import os
 import re
 import sys
 from pathlib import Path
@@ -79,7 +82,7 @@ def read_text_auto(filepath: str) -> Tuple[str, str]:
     else:
         raw = Path(filepath).read_bytes()
         text, enc = decode_bytes_auto(raw)
-    return text.replace("\r\n", "\n").replace("\r", "\n"), enc
+    return text.lstrip("\ufeff").replace("\r\n", "\n").replace("\r", "\n"), enc
 
 
 def write_text_utf8(filepath: str, text: str) -> None:
@@ -247,7 +250,15 @@ def main() -> None:
     parser.add_argument("--split-limit", type=int, default=120, help="超长砖墙段自动拆段字数阈值，默认 120")
     args = parser.parse_args()
 
-    raw, _enc = read_text_auto(args.input)
+    if args.input != "-" and os.path.isdir(args.input):
+        print(f"错误: {args.input} 是目录而非文本文件", file=sys.stderr)
+        sys.exit(1)
+
+    try:
+        raw, _enc = read_text_auto(args.input)
+    except OSError as e:
+        print(f"错误: 无法读取文件 {args.input}（可能不存在或无权限）: {e}", file=sys.stderr)
+        sys.exit(1)
 
     cleaned, changed = clean_text(
         raw,
@@ -256,14 +267,19 @@ def main() -> None:
         flatten_narr_excl=args.flatten_narr_excl,
     )
 
-    if args.in_place and args.input != "-":
-        write_text_utf8(args.input, cleaned)
-        print(f"Cleaned {args.input} ({changed} changes, {len(cleaned)} chars)")
-    elif args.output:
-        write_text_utf8(args.output, cleaned)
-        print(f"Wrote {args.output} ({changed} changes, {len(cleaned)} chars)")
-    else:
-        sys.stdout.write(cleaned)
+    try:
+        if args.in_place and args.input != "-":
+            write_text_utf8(args.input, cleaned)
+            print(f"Cleaned {args.input} ({changed} changes, {len(cleaned)} chars)")
+        elif args.output:
+            write_text_utf8(args.output, cleaned)
+            print(f"Wrote {args.output} ({changed} changes, {len(cleaned)} chars)")
+        else:
+            sys.stdout.write(cleaned)
+    except OSError as e:
+        target = args.output or args.input
+        print(f"错误: 无法写入文件 {target}（可能为只读或正被 Word/WPS/编辑器占用）: {e}", file=sys.stderr)
+        sys.exit(1)
 
 
 if __name__ == "__main__":
