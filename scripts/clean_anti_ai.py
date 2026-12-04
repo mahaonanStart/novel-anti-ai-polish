@@ -24,6 +24,70 @@ MULTI_COMMA_RE = re.compile(r"，{2,}")
 MULTI_EXCL_RE = re.compile(r"[！!]{2,}")
 
 
+def configure_stdio_utf8() -> None:
+    """Windows 终端零配置中文自适配：自动切 UTF-8 代码页并重配标准流，免去手动 chcp 65001 与 PYTHONIOENCODING。"""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            kernel32 = ctypes.windll.kernel32
+            kernel32.SetConsoleOutputCP(65001)
+            kernel32.SetConsoleCP(65001)
+        except Exception:
+            pass
+    for stream_name in ("stdin", "stdout", "stderr"):
+        stream = getattr(sys, stream_name, None)
+        if stream is not None and hasattr(stream, "reconfigure"):
+            try:
+                stream.reconfigure(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+def decode_bytes_auto(raw: bytes) -> Tuple[str, str]:
+    """自动识别常见中文编码（UTF-8 / UTF-8-BOM / UTF-16 LE|BE / GB18030|GBK|GB2312 / Big5），
+    兼容 Windows 记事本、cmd echo 与 PowerShell 重定向生成的文件。"""
+    if not raw:
+        return "", "utf-8"
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw.decode("utf-8-sig", errors="replace"), "utf-8-sig"
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", errors="replace"), "utf-16"
+    sample = raw[:4096]
+    if b"\x00" in sample and sample.count(b"\x00") > len(sample) * 0.2:
+        for enc in ("utf-16-le", "utf-16-be"):
+            try:
+                return raw.decode(enc), enc
+            except UnicodeDecodeError:
+                pass
+    for enc in ("utf-8", "gb18030", "big5"):
+        try:
+            return raw.decode(enc), enc
+        except UnicodeDecodeError:
+            continue
+    return raw.decode("utf-8", errors="replace"), "utf-8-lossy"
+
+
+def read_text_auto(filepath: str) -> Tuple[str, str]:
+    """跨平台自动编码读取文件或标准输入（-），统一换行符为 \\n，返回 (正文, 识别编码)。"""
+    if filepath == "-":
+        if hasattr(sys.stdin, "buffer"):
+            raw = sys.stdin.buffer.read()
+            text, enc = decode_bytes_auto(raw)
+        else:
+            text, enc = sys.stdin.read(), "utf-8"
+    else:
+        raw = Path(filepath).read_bytes()
+        text, enc = decode_bytes_auto(raw)
+    return text.replace("\r\n", "\n").replace("\r", "\n"), enc
+
+
+def write_text_utf8(filepath: str, text: str) -> None:
+    """统一以无 BOM UTF-8 + LF 写出清洗后文件。"""
+    with open(filepath, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
+
+
 def detect_quote_style(text: str) -> Tuple[str, str]:
     """自动识别原书全角引号对；默认返回中文弯引号 (“”, ”)。"""
     curly = text.count("“") + text.count("”")
@@ -173,6 +237,7 @@ def clean_text(
 
 
 def main() -> None:
+    configure_stdio_utf8()
     parser = argparse.ArgumentParser(description="零 Token 确定性中文网文排版清洗与边界去重器（原作者保真版）")
     parser.add_argument("input", help="输入文件路径，传 - 表示从标准输入读取")
     parser.add_argument("-i", "--in-place", action="store_true", help="直接就地覆盖原文件")
@@ -182,10 +247,7 @@ def main() -> None:
     parser.add_argument("--split-limit", type=int, default=120, help="超长砖墙段自动拆段字数阈值，默认 120")
     args = parser.parse_args()
 
-    if args.input == "-":
-        raw = sys.stdin.read()
-    else:
-        raw = Path(args.input).read_text(encoding="utf-8")
+    raw, _enc = read_text_auto(args.input)
 
     cleaned, changed = clean_text(
         raw,
@@ -195,10 +257,10 @@ def main() -> None:
     )
 
     if args.in_place and args.input != "-":
-        Path(args.input).write_text(cleaned, encoding="utf-8")
+        write_text_utf8(args.input, cleaned)
         print(f"Cleaned {args.input} ({changed} changes, {len(cleaned)} chars)")
     elif args.output:
-        Path(args.output).write_text(cleaned, encoding="utf-8")
+        write_text_utf8(args.output, cleaned)
         print(f"Wrote {args.output} ({changed} changes, {len(cleaned)} chars)")
     else:
         sys.stdout.write(cleaned)

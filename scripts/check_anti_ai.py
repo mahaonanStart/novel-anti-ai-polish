@@ -23,6 +23,9 @@ import time
 from collections import Counter
 
 _SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+if _SCRIPT_DIR not in sys.path:
+    sys.path.insert(0, _SCRIPT_DIR)
+from clean_anti_ai import clean_text as _clean_text_fn, configure_stdio_utf8, read_text_auto, write_text_utf8  # noqa: E402
 LM_CANDIDATES = [
     os.path.join(_SCRIPT_DIR, "..", "assets", "classic_lm_640.json.gz"),
     os.path.join(_SCRIPT_DIR, "..", "assets", "classic_lm_640.json"),
@@ -534,8 +537,9 @@ def analyze_text(text: str, label: str = "<stdin>", profile_name: str = "auto", 
     plens = [len(re.sub(r"\s+", "", p)) for p in paras]
     clean = "".join(re.sub(r"\s+", "", p) for p in paras)
     n = len(clean)
-    if n < 200:
+    if n < 10:
         return None
+    is_short = n < 200
     k = n / 1000.0
     zh_only = NON_ZH_RE.sub("", clean)
 
@@ -695,10 +699,10 @@ def analyze_text(text: str, label: str = "<stdin>", profile_name: str = "auto", 
             + 0.15 * max(0.0, (w_micro_k - 12.0) / 10.0)
             + 0.25 * max(0.0, (w_h650 - 9.05) / 0.60)
             + 0.25 * max(0.0, (w_avgp - 49.0) / 12.0)
-            + 0.20 * max(0.0, (w_ttr - cfg["win_ttr_max"]) / 4.0)
-            + 0.20 * max(0.0, (9.0 - w_narr_shi_k) / 6.0)
-            + 0.15 * max(0.0, (10.0 - w_narr_le_k) / 8.0)
-            + 0.15 * max(0.0, (4.0 - w_cog_k) / 3.0)
+            + (0.0 if cn < 250 else 0.20 * max(0.0, (w_ttr - cfg["win_ttr_max"]) / 4.0))
+            + (0.0 if cn < 250 else 0.20 * max(0.0, (9.0 - w_narr_shi_k) / 6.0))
+            + (0.0 if cn < 250 else 0.15 * max(0.0, (10.0 - w_narr_le_k) / 8.0))
+            + (0.0 if cn < 250 else 0.15 * max(0.0, (4.0 - w_cog_k) / 3.0))
             + 0.30 * max(0.0, (w_cliche - 1) / 2.0)
         )
         w_pred_aigc = 1.0 - math.exp(-w_raw_risk * 1.4)
@@ -716,23 +720,23 @@ def analyze_text(text: str, label: str = "<stdin>", profile_name: str = "auto", 
             # v15 基础档极速护栏：只拦真正把朱雀打黄/打红的 8 大高杠杆根因，杜绝 0.1% 边界死循环
             if st == 0 and plens and plens[0] > 75:
                 w_flags.append(f"首段过长({plens[0]}字)")
-            if w_ttr > 53.5:
+            if cn >= 250 and w_ttr > 53.5:
                 w_flags.append(f"高TTR({w_ttr:.1f}%)")
             if w_avgp > 64.0:
                 w_flags.append(f"砖墙段({w_avgp:.1f})")
-            if w_long_c_pct > 34.0:
+            if cn >= 120 and w_long_c_pct > 34.0:
                 w_flags.append(f"长分句堆砌({w_long_c_pct:.0f}%)")
-            if w_de < 9:
+            if cn >= 250 and w_de < 9:
                 w_flags.append(f"的断档({w_de})")
-            if w_q_pct < 30.0 and w_shi < 3:
+            if cn >= 250 and w_q_pct < 30.0 and w_shi < 3:
                 w_flags.append(f"是断档({w_shi})")
             if w_cliche >= 2:
                 w_flags.append(f"AI套话扎堆({w_cliche})")
             if max_sim300 >= 3:
                 w_flags.append(f"比喻扎堆({max_sim300}/300字)")
-            if w_narr_zhe_k > 22.0:
+            if w_narr_zhe_k > 22.0 and w_narr.count("着") >= 2:
                 w_flags.append(f"着过载({w_narr_zhe_k:.1f}/k)")
-            if w_drama_k >= 14.0:
+            if w_drama_k >= 14.0 and len(DRAMA_RE.findall(chunk)) >= 2:
                 w_flags.append(f"剧场词扎堆({w_drama_k:.1f}/k)")
             if w_pred_aigc >= 0.45:
                 w_flags.append(f"AI高风险(pred={w_pred_aigc:.2f},H650={w_h650:.2f})")
@@ -977,12 +981,17 @@ def analyze_text(text: str, label: str = "<stdin>", profile_name: str = "auto", 
     for ow in sk650.get("overpolish_warns", []):
         global_fails.append(ow)
     res["global_fails"] = global_fails
+    res["short_text_mode"] = is_short
+    if is_short:
+        res["short_text_note"] = f"当前文本共 {n} 字（少于 200 字），已启用短文本轻量体检模式；建议输入 ≥500 字完整章节以获得更准确滑窗评估。"
 
     if not quiet:
         print("=" * 98)
         mode_tag = "650部经典骨架快速体检" if mode == "fast" else "650部经典严格全检"
         print(f"【通用网文去AI味体检 · {mode_tag}】 {filepath}  ({elapsed_ms:.1f}ms)")
         print(f"  文风档案: [{profile_name}] {cfg['label']}")
+        if is_short:
+            print(f"  ⚠️ 短文本轻量模式: {res['short_text_note']}")
         print("=" * 98)
         print("1. 【650部经典小说节奏与突发性】(守分句短 + 句内长短差，禁整齐豆腐块与装酷纯短叙):")
         print(f"   - 字数: {n} | 段落: {len(paras)} | 平均段长: {avg_p:.1f} {list(cfg['avg_p'])} | 最长段: {max(plens)} | 超长段(>{cfg['max_p_len']}): {len(overlong_p)} [0]")
@@ -1030,25 +1039,18 @@ def analyze_text(text: str, label: str = "<stdin>", profile_name: str = "auto", 
 
 
 def analyze_file(filepath: str, profile_name: str = "auto", quiet: bool = False, mode: str = "fast"):
-    if filepath == "-":
-        text = sys.stdin.read()
-    else:
-        with open(filepath, "r", encoding="utf-8") as f:
-            text = f.read()
-    return analyze_text(text, label=filepath, profile_name=profile_name, quiet=quiet, mode=mode)
+    text, enc = read_text_auto(filepath)
+    res = analyze_text(text, label=filepath, profile_name=profile_name, quiet=quiet, mode=mode)
+    if res is not None and enc != "utf-8":
+        res["source_encoding"] = enc
+    return res
 
 
 def clean_file_in_place(filepath: str, strip_brackets: bool = False) -> int:
-    """调用同目录 clean_anti_ai 执行 0-Token 无损排版清洗 + 边界重复段去重。"""
-    if _SCRIPT_DIR not in sys.path:
-        sys.path.insert(0, _SCRIPT_DIR)
-    from clean_anti_ai import clean_text
-
-    with open(filepath, "r", encoding="utf-8") as f:
-        raw = f.read()
-    cleaned, changed = clean_text(raw, strip_brackets=strip_brackets)
-    with open(filepath, "w", encoding="utf-8") as f:
-        f.write(cleaned)
+    """调用同目录 clean_anti_ai 执行 0-Token 无损排版清洗 + 边界重复段去重（自动兼容 GBK/UTF-8-BOM/UTF-16）。"""
+    raw, _enc = read_text_auto(filepath)
+    cleaned, changed = _clean_text_fn(raw, strip_brackets=strip_brackets)
+    write_text_utf8(filepath, cleaned)
     return changed
 
 
@@ -1074,8 +1076,8 @@ def collect_bad_snippets(filepath: str, bad_windows, max_lines: int = 32, max_wi
     """一次性提取全部报红窗口原文行（最多 6 窗 / 32 行），便于单次批量修补，彻底杜绝逐窗反复拉扯。"""
     if not bad_windows or filepath == "-":
         return {}
-    with open(filepath, "r", encoding="utf-8") as f:
-        paras = [l.strip() for l in f if l.strip()]
+    text, _ = read_text_auto(filepath)
+    paras = [l.strip() for l in text.splitlines() if l.strip()]
     top_bws = sorted(bad_windows, key=lambda x: x.get("pred", 0), reverse=True)[:max_windows]
     wanted = set()
     for bw in top_bws:
@@ -1120,6 +1122,7 @@ def build_patch_prescription(r: dict) -> list:
 
 
 def main():
+    configure_stdio_utf8()
     parser = argparse.ArgumentParser(description="通用中文网文去 AI 味 650 本经典体检与 0-Token 预处理引擎")
     parser.add_argument("paths", nargs="+", help="待检文件、目录或 -（标准输入）")
     parser.add_argument("--profile", default="auto", choices=["auto"] + list(PROFILES.keys()) + list(PROFILE_ALIASES.keys()), help="题材文风档案（默认 auto 自动识别）")
@@ -1134,8 +1137,7 @@ def main():
 
     orig_text = None
     if args.orig and os.path.exists(args.orig):
-        with open(args.orig, "r", encoding="utf-8") as f:
-            orig_text = f.read()
+        orig_text, _ = read_text_auto(args.orig)
 
     files = []
     for p in args.paths:
@@ -1159,12 +1161,12 @@ def main():
     if len(files) == 1 and args.compact:
         r = analyze_file(files[0], args.profile, quiet=True, mode=args.mode)
         if r is None:
-            print(json.dumps({"error": "文本过短（少于200字），跳过体检"}, ensure_ascii=False))
+            print(json.dumps({"error": "文本过短（不足10字），无法体检"}, ensure_ascii=False))
             return
         fid = None
         if orig_text is not None and files[0] != "-":
-            with open(files[0], "r", encoding="utf-8") as f:
-                fid = compare_with_orig(orig_text, f.read())
+            cur_t, _ = read_text_auto(files[0])
+            fid = compare_with_orig(orig_text, cur_t)
 
         bad_ratio = (r["bad_win_cnt"] / r["total_win"]) if r["total_win"] else 0.0
         sk = r.get("skeleton650") or {}
@@ -1246,10 +1248,10 @@ def main():
     if len(files) == 1 and not args.json:
         r = analyze_file(files[0], args.profile, quiet=False, mode=args.mode)
         if r is None:
-            print("文本过短（少于200字），跳过体检", file=sys.stderr)
+            print("文本过短（不足10字），无法体检", file=sys.stderr)
         elif orig_text is not None and files[0] != "-":
-            with open(files[0], "r", encoding="utf-8") as f:
-                fid = compare_with_orig(orig_text, f.read())
+            cur_t, _ = read_text_auto(files[0])
+            fid = compare_with_orig(orig_text, cur_t)
             print("\n7. 【原作者保真核对 (--orig)】:")
             print(
                 f"   - 字数: {fid['orig_chars']} -> {fid['now_chars']} ({fid['len_ratio']*100:.1f}%) | "

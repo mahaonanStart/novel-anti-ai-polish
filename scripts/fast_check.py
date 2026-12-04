@@ -21,7 +21,7 @@ if _SCRIPT_DIR not in sys.path:
     sys.path.insert(0, _SCRIPT_DIR)
 
 import check_anti_ai as caa  # noqa: E402
-from clean_anti_ai import clean_text  # noqa: E402
+from clean_anti_ai import clean_text, configure_stdio_utf8, read_text_auto, write_text_utf8  # noqa: E402
 
 
 def load_genre_fewshot(profile_name: str) -> str:
@@ -43,8 +43,8 @@ def load_genre_fewshot(profile_name: str) -> str:
 def collect_all_bad_snippets(filepath: str, bad_windows: list, max_lines: int = 32, max_windows: int = 6) -> dict:
     if not bad_windows or filepath == "-":
         return {}
-    with open(filepath, "r", encoding="utf-8") as f:
-        paras = [l.strip() for l in f if l.strip()]
+    text, _ = read_text_auto(filepath)
+    paras = [l.strip() for l in text.splitlines() if l.strip()]
     top_bws = sorted(bad_windows, key=lambda x: x.get("pred", 0), reverse=True)[:max_windows]
     wanted = set()
     for bw in top_bws:
@@ -59,8 +59,9 @@ def collect_all_bad_snippets(filepath: str, bad_windows: list, max_lines: int = 
 
 
 def main() -> None:
+    configure_stdio_utf8()
     ap = argparse.ArgumentParser(description="极速一体化去 AI 味清洗 + 分诊 + 原稿保真核对（v17）")
-    ap.add_argument("path", help="待检章节文件路径")
+    ap.add_argument("path", help="待检章节文件路径，传 - 表示从标准输入读取")
     ap.add_argument("--profile", default="auto", help="题材档案（默认 auto 自动识别）")
     ap.add_argument("--orig", help="可选：未精修原稿路径，同步核对字数/数字/专名留存率与 4-gram 脱壳深度")
     ap.add_argument("--clean-in-place", action="store_true", help="体检前就地执行保真排版清洗与边界去重")
@@ -68,48 +69,62 @@ def main() -> None:
     ap.add_argument("--with-fewshot", action="store_true", help="需要 FULL_REWRITE 时直接内联匹配题材 1 节样例")
     args = ap.parse_args()
 
-    if not os.path.exists(args.path):
+    if args.path != "-" and not os.path.exists(args.path):
         print(json.dumps({"error": f"文件不存在: {args.path}"}, ensure_ascii=False))
         sys.exit(1)
 
     cleaned_changes = 0
-    if args.clean_in_place:
-        raw = open(args.path, "r", encoding="utf-8").read()
+    src_enc = "utf-8"
+    cur_text_cached = None
+    if args.clean_in_place and args.path != "-":
+        raw, src_enc = read_text_auto(args.path)
         cleaned, cleaned_changes = clean_text(raw, strip_brackets=False)
-        with open(args.path, "w", encoding="utf-8") as f:
-            f.write(cleaned)
+        write_text_utf8(args.path, cleaned)
+        cur_text_cached = cleaned
 
-    r = caa.analyze_file(args.path, args.profile, quiet=True, mode="fast")
+    if args.path == "-":
+        cur_text_cached, src_enc = read_text_auto("-")
+        r = caa.analyze_text(cur_text_cached, label="<stdin>", profile_name=args.profile, quiet=True, mode="fast")
+        if r is not None and src_enc != "utf-8":
+            r["source_encoding"] = src_enc
+    else:
+        r = caa.analyze_file(args.path, args.profile, quiet=True, mode="fast")
+        if r is not None and args.clean_in_place and src_enc != "utf-8":
+            r["source_encoding"] = src_enc
     if r is None:
-        print(json.dumps({"error": "文本过短（少于200字），跳过体检"}, ensure_ascii=False))
+        print(json.dumps({"error": "文本过短（不足10字），无法体检"}, ensure_ascii=False))
         return
 
     fid = None
     if args.orig and os.path.exists(args.orig):
-        orig_text = open(args.orig, "r", encoding="utf-8").read()
-        cur_text = open(args.path, "r", encoding="utf-8").read()
-        fid = caa.compare_with_orig(orig_text, cur_text)
+        orig_text, _ = read_text_auto(args.orig)
+        if cur_text_cached is None:
+            cur_text_cached, _ = read_text_auto(args.path)
+        fid = caa.compare_with_orig(orig_text, cur_text_cached)
 
     bad_ratio = (r["bad_win_cnt"] / r["total_win"]) if r["total_win"] else 0.0
     sk = r.get("skeleton650") or {}
+    is_short = bool(r.get("short_text_mode"))
 
     p0_fails: list[str] = []
     if r["bad_win_cnt"] > 0:
         p0_fails.append(f"存在{r['bad_win_cnt']}个高风险滑窗")
     for ow in sk.get("overpolish_warns", []):
+        if is_short and ow.startswith("电报体"):
+            continue
         p0_fails.append(ow)
     if fid:
         for fw in fid.get("fidelity_warnings", []):
             p0_fails.append(fw)
         if fid.get("overlap_4g", 0.0) > 0.48 and not any("重合过高" in w for w in p0_fails):
             p0_fails.append(f"4-gram重合偏高({fid['overlap_4g']:.2f}>0.48，脱壳偏浅，请重排句式骨架)")
-    if r["q_ratio"] >= 10.0 and sk.get("tags650_k", 0) < 1.8:
+    if not is_short and r["q_ratio"] >= 10.0 and sk.get("tags650_k", 0) < 1.8:
         p0_fails.append(f"650对话标签偏少={sk['tags650_k']}/k<1.8")
-    if sk.get("glue650_k", 0) < 5.5:
+    if not is_short and sk.get("glue650_k", 0) < 5.5:
         p0_fails.append(f"650粘合词偏少={sk['glue650_k']}/k<5.5")
-    if sk.get("le_end_k", 0) > 5.0:
+    if not is_short and sk.get("le_end_k", 0) > 5.0:
         p0_fails.append(f"句尾了。过密={sk['le_end_k']}/k>5.0")
-    if sk.get("tells_k", 0) > 4.5:
+    if sk.get("tells_k", 0) > 4.5 and (not is_short or sk.get("tells_k", 0) > 12.0):
         p0_fails.append(f"现代LLM腔={sk['tells_k']}/k>4.5")
     if sk.get("bracket_boxes", 0) >= 4:
         p0_fails.append(f"连片【】框={sk['bracket_boxes']}处>=4")
@@ -123,7 +138,7 @@ def main() -> None:
             p0_fails.append(sw)
 
     skip_prefix = ("650对话标签", "650粘合词", "句尾了。", "现代LLM腔", "连片【】", "口癖刷分", "电报体", "垫字", "生硬文言", "润色病句")
-    p1_deep_tips = [gf for gf in r["global_fails"] if gf not in p0_fails and not gf.startswith(skip_prefix)]
+    p1_deep_tips = [] if is_short else [gf for gf in r["global_fails"] if gf not in p0_fails and not gf.startswith(skip_prefix)]
     p0_pass = len(p0_fails) == 0
 
     if p0_pass:
@@ -152,6 +167,11 @@ def main() -> None:
         "style_warnings": r["style_warnings"],
         "bad_windows": sorted(r["bad_windows"], key=lambda x: x.get("pred", 0), reverse=True)[:6],
     }
+    if r.get("source_encoding"):
+        out["source_encoding"] = r["source_encoding"]
+    if is_short:
+        out["short_text_mode"] = True
+        out["short_text_note"] = r.get("short_text_note", "")
     if args.clean_in_place:
         out["cleaned_changes"] = cleaned_changes
     if fid is not None:
