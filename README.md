@@ -1,9 +1,12 @@
 # novel-anti-ai-polish · 中文网文去 AI 味通用 Agent Skill
 
-[![License: Non-Commercial](https://img.shields.io/badge/License-Non--Commercial-red.svg)](./LICENSE)
-[![Python 3.9+](https://img.shields.io/badge/Python-3.9%2B%20Zero%20Deps-blue.svg)](#直接在终端里试跑cli-独立可用)
-[![Agent Skill](https://img.shields.io/badge/Agent%20Skill-Open%20Standard-orange.svg)](#30-秒安装任意-agent-通用)
-[![InkSpire](https://img.shields.io/badge/Maintained%20by-%E5%A2%A8%E7%81%B5%E5%B0%8F%E8%AF%B4%20InkSpire-purple.svg)](https://inkspires.cn)
+[![License: Non-Commercial](https://img.shields.io/static/v1?label=License&message=Non-Commercial&color=red)](./LICENSE)
+[![Python 3.9+ Zero Deps](https://img.shields.io/static/v1?label=Python&message=3.9%2B+Zero+Deps&color=blue)](#直接在终端里试跑cli-独立可用)
+[![Agent Skill](https://img.shields.io/static/v1?label=Agent+Skill&message=Open+Standard&color=orange)](#30-秒安装任意-agent-通用)
+[![InkSpire](https://img.shields.io/static/v1?label=InkSpire&message=%E5%A2%A8%E7%81%B5%E5%9B%A2%E9%98%9F&color=7c3aed)](https://inkspires.cn)
+[![小说去AI · 朱雀优化](https://img.shields.io/static/v1?label=%E5%B0%8F%E8%AF%B4%E5%8E%BBAI&message=%E6%9C%B1%E9%9B%80%E6%A3%80%E6%B5%8B%E4%BC%98%E5%8C%96&color=10b981)](#实测效果对比腾讯朱雀-ai-检测)
+
+`#小说` `#网文` `#去AI` `#去AI味` `#朱雀` `#朱雀AI检测` `#降AI率` `#网文精修` `#AgentSkill` `#墨灵小说`
 
 > 由 **[墨灵小说（InkSpire）](https://inkspires.cn)** 团队开源维护 · 装进任意 AI Agent 即可用的中文网文去 AI 味精修与量化体检技能。基于 **650 部前 LLM 经典中文网文** 统计语言模型与真实行文骨架打造，**纯 Python 标准库、零第三方依赖、单章 ~15 ms 本地体检**，支持 **快速模式 / 深度模式 / 朱雀报告定点微调**。
 
