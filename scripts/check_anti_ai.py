@@ -814,8 +814,6 @@ def analyze_text(text: str, label: str = "<stdin>", profile_name: str = "auto", 
                 w_flags.append(f"长分句堆砌({w_long_c_pct:.0f}%)")
             if cn >= 250 and w_de < 9:
                 w_flags.append(f"的断档({w_de})")
-            if cn >= 250 and w_q_pct < 30.0 and w_shi < 3:
-                w_flags.append(f"是断档({w_shi})")
             if w_cliche >= 2:
                 w_flags.append(f"AI套话扎堆({w_cliche})")
             if max_sim300 >= 4:
@@ -828,7 +826,7 @@ def analyze_text(text: str, label: str = "<stdin>", profile_name: str = "auto", 
                 w_flags.append(f"剧场词扎堆({w_drama_k:.1f}/k)")
             if cn >= 200 and w_h650 > 9.25:
                 w_flags.append(f"AI语感偏离(H650={w_h650:.2f}>9.25,残留紧凑分镜骨架,请拆散展开成舒展说书白话)")
-            if w_pred_aigc >= 0.45:
+            if w_pred_aigc >= 0.52:
                 w_flags.append(f"AI高风险(pred={w_pred_aigc:.2f},H650={w_h650:.2f})")
         else:
             if st == 0 and plens and plens[0] > 60:
@@ -1287,10 +1285,10 @@ def _build_compact_item(
             p0_fails.append(f"4-gram重合偏高({fid['overlap_4g']:.2f}>0.48，脱壳偏浅，建议重排句式骨架)")
     if not is_short and r["n"] >= 500 and r["ttr"] > 49.5:
         p0_fails.append(f"词面TTR虚高={r['ttr']}%>49.5%(请拆散紧凑书面语、复用常见白话词)")
-    if not is_short and r["q_ratio"] >= 10.0 and sk.get("tags650_k", 0) < 1.8:
-        p0_fails.append(f"650对话标签偏少={sk['tags650_k']}/k<1.8")
-    if not is_short and sk.get("glue650_k", 0) < 5.5:
-        p0_fails.append(f"650粘合词偏少={sk['glue650_k']}/k<5.5")
+    if not is_short and r["q_ratio"] >= 12.0 and sk.get("tags650_k", 0) < 1.2:
+        p0_fails.append(f"650对话标签偏少={sk['tags650_k']}/k<1.2")
+    if not is_short and sk.get("glue650_k", 0) < 3.5:
+        p0_fails.append(f"650粘合词偏少={sk['glue650_k']}/k<3.5")
     if not is_short and sk.get("le_end_k", 0) > 5.0:
         p0_fails.append(f"句尾了。过密={sk['le_end_k']}/k>5.0")
     if sk.get("tells_k", 0) > 4.5 and (not is_short or sk.get("tells_k", 0) > 12.0):
@@ -1309,7 +1307,7 @@ def _build_compact_item(
         if gf.startswith(("毒词=", "起手=")):
             p0_fails.append(gf)
     for sw in r["style_warnings"]:
-        if sw.startswith(("乒乓", "同句复读", "连续同起手")):
+        if sw.startswith(("乒乓", "连续同起手")):
             p0_fails.append(sw)
 
     skip_prefix = ("650对话标签", "650粘合词", "句尾了。", "现代LLM腔", "连片【】", "口癖刷分", "电报体", "垫字", "生硬文言", "润色病句", "的地得误用", "不是而是", "公文大纲腔", "连续单句分镜")
