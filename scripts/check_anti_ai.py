@@ -658,12 +658,12 @@ def analyze_text(text: str, label: str = "<stdin>", profile_name: str = "auto", 
         bad_dry.append((cur_dry, start_l, len(paras)))
     max_dry = max(max_dry, cur_dry)
 
-    # 2. 人工深水区词汇分布
+    # 2. 人工深水区词汇分布（短文按 Heaps 律折算至 500 字等效 TTR，避免 <500 字短文误报高 TTR）
     if n >= 500:
         ttrs = [len(set(clean[i : i + 500])) / 500.0 * 100.0 for i in range(0, n - 499, 250)]
         avg_ttr = sum(ttrs) / len(ttrs)
     else:
-        avg_ttr = len(cc) / n * 100.0
+        avg_ttr = (len(cc) / n * 100.0) * ((n / 500.0) ** 0.28)
     bi, tri = calc_ngram_repetition(zh_only, 120)
     shi_k = cc["是"] / k
     you_k = cc["有"] / k
@@ -750,6 +750,7 @@ def analyze_text(text: str, label: str = "<stdin>", profile_name: str = "auto", 
         w_avgs = sum(w_sents) / len(w_sents) if w_sents else 0.0
         w_scv = cv(w_sents)
         w_ttr = len(set(chunk)) / cn * 100.0
+        w_ttr_adj = w_ttr * ((cn / 500.0) ** 0.28) if cn < 500 else w_ttr
         w_de = pref_de[ed] - pref_de[st]
         w_le = pref_le[ed] - pref_le[st]
         w_sy = pref_sy[ed] - pref_sy[st]
@@ -779,9 +780,9 @@ def analyze_text(text: str, label: str = "<stdin>", profile_name: str = "auto", 
             0.30 * max(0.0, (w_narr_zhe_k - 14.0) / 8.0)
             + 0.25 * max(0.0, (w_drama_k - 6.0) / 10.0)
             + 0.15 * max(0.0, (w_micro_k - 12.0) / 10.0)
-            + 0.25 * max(0.0, (w_h650 - 9.05) / 0.60)
-            + 0.25 * max(0.0, (w_avgp - 49.0) / 12.0)
-            + (0.0 if cn < 250 else 0.20 * max(0.0, (w_ttr - cfg["win_ttr_max"]) / 4.0))
+            + 0.55 * max(0.0, (w_h650 - 8.95) / 0.55)
+            + 0.20 * max(0.0, (w_avgp - 52.0) / 12.0)
+            + (0.0 if cn < 250 else 0.22 * max(0.0, (w_ttr_adj - cfg["win_ttr_max"]) / 4.0))
             + (0.0 if cn < 250 else 0.20 * max(0.0, (9.0 - w_narr_shi_k) / 6.0))
             + (0.0 if cn < 250 else 0.15 * max(0.0, (10.0 - w_narr_le_k) / 8.0))
             + (0.0 if cn < 250 else 0.15 * max(0.0, (4.0 - w_cog_k) / 3.0))
@@ -805,8 +806,8 @@ def analyze_text(text: str, label: str = "<stdin>", profile_name: str = "auto", 
             # v15 基础档极速护栏：只拦真正把朱雀打黄/打红的 8 大高杠杆根因，杜绝 0.1% 边界死循环
             if st == 0 and plens and plens[0] > 75:
                 w_flags.append(f"首段过长({plens[0]}字)")
-            if cn >= 250 and w_ttr > 53.5:
-                w_flags.append(f"高TTR({w_ttr:.1f}%)")
+            if cn >= 250 and w_ttr_adj > 53.5:
+                w_flags.append(f"高TTR({w_ttr_adj:.1f}%)")
             if w_avgp > 64.0:
                 w_flags.append(f"砖墙段({w_avgp:.1f})")
             if cn >= 120 and w_long_c_pct > 34.0:
@@ -825,13 +826,15 @@ def analyze_text(text: str, label: str = "<stdin>", profile_name: str = "auto", 
                 w_flags.append(f"着过载({w_narr_zhe_k:.1f}/k)")
             if w_drama_k >= 14.0 and len(DRAMA_RE.findall(chunk)) >= 2:
                 w_flags.append(f"剧场词扎堆({w_drama_k:.1f}/k)")
+            if cn >= 200 and w_h650 > 9.25:
+                w_flags.append(f"AI语感偏离(H650={w_h650:.2f}>9.25,残留紧凑分镜骨架,请拆散展开成舒展说书白话)")
             if w_pred_aigc >= 0.45:
                 w_flags.append(f"AI高风险(pred={w_pred_aigc:.2f},H650={w_h650:.2f})")
         else:
             if st == 0 and plens and plens[0] > 60:
                 w_flags.append(f"首段过长({plens[0]}字)")
-            if w_ttr > cfg["win_ttr_max"]:
-                w_flags.append(f"TTR({w_ttr:.1f}%)")
+            if w_ttr_adj > cfg["win_ttr_max"]:
+                w_flags.append(f"TTR({w_ttr_adj:.1f}%)")
             if w_avgp > cfg["win_avgp_max"]:
                 w_flags.append(f"局段长({w_avgp:.1f})")
             if w_avgs > cfg["win_avgs_max"]:
@@ -870,6 +873,8 @@ def analyze_text(text: str, label: str = "<stdin>", profile_name: str = "auto", 
                 w_flags.append(f"着过载({w_narr_zhe_k:.1f}/k)")
             if w_drama_k >= 16.0:
                 w_flags.append(f"剧场词扎堆({w_drama_k:.1f}/k)")
+            if cn >= 200 and w_h650 > 9.25:
+                w_flags.append(f"AI语感偏离(H650={w_h650:.2f}>9.25,残留紧凑分镜骨架,请拆散展开成舒展说书白话)")
             if w_pred_aigc >= 0.48:
                 w_flags.append(f"AI高风险(pred={w_pred_aigc:.2f},H650={w_h650:.2f})")
             # 250字子窗反盲区检测（捕捉跨窗边界的「的塌陷」与「静态外貌定语堆砌」死角）
@@ -1207,6 +1212,8 @@ def build_patch_prescription(r: dict) -> list:
         tips.append("压低句尾「……了。」密度，改用陈述/对白/「……的。」自然收句")
     if sk.get("bracket_boxes", 0) >= 4:
         tips.append("将连片【】系统框融进主角视角自然叙述，仅留 0~2 处极简提示")
+    if "AI语感偏离" in str(r.get("bad_windows", [])):
+        tips.append("彻底拆散紧缩 AI 镜头句（如「冷雨没停，步子有些沉」「满地狼藉」「豁口的粗瓷茶碗」），用舒展平实的说书大白话完整展开讲透，把每窗 H650 压到 9.20 以下")
     if "TTR=" in gf or "bi/tri=" in gf or "他她=" in gf:
         tips.append("把报红行里的「他/她」换成具体人名，统一场景道具词，删掉生僻书面形容词")
     if "的=" in gf or "是有=" in gf or "是的=" in gf or "笔癖=" in gf:
@@ -1278,6 +1285,8 @@ def _build_compact_item(
             p0_fails.append(fw)
         if fid.get("overlap_4g", 0.0) > 0.48 and not any("重合过高" in w for w in p0_fails):
             p0_fails.append(f"4-gram重合偏高({fid['overlap_4g']:.2f}>0.48，脱壳偏浅，建议重排句式骨架)")
+    if not is_short and r["n"] >= 500 and r["ttr"] > 49.5:
+        p0_fails.append(f"词面TTR虚高={r['ttr']}%>49.5%(请拆散紧凑书面语、复用常见白话词)")
     if not is_short and r["q_ratio"] >= 10.0 and sk.get("tags650_k", 0) < 1.8:
         p0_fails.append(f"650对话标签偏少={sk['tags650_k']}/k<1.8")
     if not is_short and sk.get("glue650_k", 0) < 5.5:
