@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """
-极速一体化去 AI 味分诊 / 无损清洗 / 原稿保真核对引擎（v18.0.0 · 103 份真实朱雀校准版，零第三方依赖，~15ms）。
+极速一体化去 AI 味分诊 / 无损清洗 / 原稿保真核对引擎（v17，零第三方依赖，~15ms）。
 专为通用 Agent 3~4 步一次到位流水线打造：
-  - 单条命令同时完成：无损排版清洗（--clean-in-place）+ 103 篇真实朱雀校准双引擎体检
-    + 现代/古风双轨语域隔离 + 反「不是…而是…」与连续单句分镜审计 + 自适应好稿轻保提示
+  - 单条命令同时完成：无损排版清洗（--clean-in-place）+ 650 本书双引擎体检
     + 自动内联对应题材样例（--with-fewshot，省去额外读文件轮次）
     + 一次提取全部报红窗口（最多 6 窗 / 32 行，省去逐窗拉扯）
-    + 原稿字数/数字/真专名/4-gram脱壳深度核对（--orig）
+    + 原稿字数/数字/专名/4-gram脱壳深度核对（--orig）
     + P0/P1 分层门禁（告别 16 条细碎阈值互相打架的空转循环）。
 """
 from __future__ import annotations
@@ -61,7 +60,7 @@ def collect_all_bad_snippets(filepath: str, bad_windows: list, max_lines: int = 
 
 def main() -> None:
     configure_stdio_utf8()
-    ap = argparse.ArgumentParser(description="极速一体化去 AI 味清洗 + 分诊 + 原稿保真核对（v18.0.0）")
+    ap = argparse.ArgumentParser(description="极速一体化去 AI 味清洗 + 分诊 + 原稿保真核对（v17）")
     ap.add_argument("path", help="待检章节文件路径，传 - 表示从标准输入读取")
     ap.add_argument("--profile", default="auto", help="题材档案（默认 auto 自动识别）")
     ap.add_argument("--orig", help="可选：未精修原稿路径，同步核对字数/数字/专名留存率与 4-gram 脱壳深度")
