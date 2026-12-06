@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
 """
-通用中文网文去 AI 味双引擎体检脚本（纯 Python 标准库，零第三方依赖）。
+通用中文网文去 AI 味双引擎体检脚本（v18.0.0 · 103 份真实朱雀 PDF 校准版，纯 Python 标准库，零第三方依赖）。
 
 核心架构（单章 ~15ms，无需 GPU / 深度学习框架）：
 1. Engine 1 — 650 部前 LLM 经典网文压缩 3-gram 统计语言模型（assets/classic_lm_640.json.gz，仅 348KB）：
-   - O(N) 计算每 500 字滑窗与 650 部真人经典的字符交叉熵偏离（H_650）；
-2. Engine 2 — 650 部经典小说 12 维物理结构、去镜头化认知语流与 650 本书真人骨架检测：
-   - 同步检测叙述「着」过载、AI 剧场/分镜词、650 本真书对话标签与粘合词、句尾「了。」疲劳、
-     现代 LLM 伪口癖、口癖刷分过载（防 Goodhart）以及连续【】系统公文框；
-   - 输出每滑窗风险值 pred ∈ [0, 1]、分诊结论（PASS / LOCAL_EDIT / FULL_REWRITE）与定点修改处方。
+   - O(N) 计算每 500 字滑窗与 650 部真人经典的字符交叉熵偏离（H_650）与 3-gram 命中率；
+2. Engine 2 — 103 份真实腾讯朱雀检测报告（294 段精确标签）5 折分组交叉验证校准的风险雷达 + 现代/古风双轨语域审计：
+   - 长度无关的每 500 字滑窗逻辑回归风险预测（r 提升至 0.56+，误报率大降）；
+   - 新增反「不是…而是… / 并没有…而是… / 反而是」对比转折腔、反公文大纲腔、反连续单句流水账分镜（chop_streak）、
+     反「的/地」误用与逗号长龙、现代题材防混入古风腔（淡淡道/询问道/为何/此人/此时）、自适应好稿轻保策略与好比喻白名单；
+   - 输出每滑窗风险值 pred ∈ [0, 1]、分诊结论（PASS / PRESERVE_LIGHT / LOCAL_EDIT / FULL_REWRITE）与定点修改处方。
 """
 from __future__ import annotations
 
@@ -63,22 +64,25 @@ DRAMA_RE = re.compile(
 MICRO_ACT_RE = re.compile(r"[扯撑靠摸按晃扫盯抓缩托掩瞪滚攥埋撞弹]")
 
 
-def calc_lm_bits(text: str) -> float:
+def calc_lm_stats(text: str) -> tuple[float, float]:
+    """返回 (H650 字符交叉熵, 650 本书 3-gram 精确命中率)。"""
     lm = get_classic_lm()
     if lm is None:
-        return 8.5
+        return 8.5, 0.16
     seq = LM_FILTER_RE.sub("", text)
     n = len(seq)
     if n < 10:
-        return 8.5
+        return 8.5, 0.16
     lp1, lp2, lp3 = lm["lp1"], lm["lp2"], lm["lp3"]
     unk1 = lm["meta"]["unk1"]
     tot = 0.0
+    hit3 = 0
     for i in range(n):
         if i >= 2:
             v3 = lp3.get(seq[i - 2 : i + 1])
             if v3 is not None:
                 tot += -v3 * 0.01
+                hit3 += 1
                 continue
         if i >= 1:
             v2 = lp2.get(seq[i - 1 : i + 1])
@@ -86,7 +90,11 @@ def calc_lm_bits(text: str) -> float:
                 tot += -v2 * 0.01 + 0.6
                 continue
         tot += -lp1.get(seq[i], unk1) * 0.01 + 1.8
-    return tot / n
+    return tot / n, hit3 / n
+
+
+def calc_lm_bits(text: str) -> float:
+    return calc_lm_stats(text)[0]
 
 # ==================== 1. 640部语料验证的真 AI 毒词清单（预编译单趟匹配） ====================
 AI_TOOLTIP_PHRASES = [
@@ -144,11 +152,52 @@ SIMILE_RE = re.compile(r"(?:像是|好像|活像|仿佛|宛如|像只|像个|像
 TOOLTIP_RE = re.compile("|".join(re.escape(w) for w in AI_TOOLTIP_PHRASES))
 FORBID_RE = re.compile("|".join(re.escape(w) for w in AI_FORBIDDEN_WORDS))
 LOGIC_RE = re.compile("因为|所以|只要|要是|如果|虽然|不过|但是|可是|毕竟|哪怕|就算|既然|或者|不然|否则|省得")
-SHIDE_RE = re.compile(r"是[^，。！？\n“”]{1,18}的")
-DUIOU_RE = re.compile(r"不是[^，。！？]{2,14}，而是")
+SHIDE_RE = re.compile(r"是[^，,。！？\n“”]{1,18}的")
+DUIOU_RE = re.compile(
+    r"(?:不是|并非|绝非|并没有|并未|没有|不再)[^，,。！？\n]{1,32}[，,]?而是"
+    r"|(?:不只是|不仅|不但)[^，,。！？\n]{1,24}[，,]?(?:更是|而且|而是)"
+    r"|反而是"
+)
+OUTLINE_BUREAU_RE = re.compile(
+    r"首先[^，,。！？\n]{1,20}[，,]?然后"
+    r"|表明了来意|说明了来意|自我介绍道"
+    r"|进行了(?:打包|整理|汇总|补充|说明|回复|汇报|操作|对比|核对|检查|记录|修改)"
+    r"|(?:其中包括|除此之外|与此同时)"
+)
+DE_SLOP_RE = re.compile(
+    r"(?:微微|轻轻|缓缓|慢慢|深深|悄悄|默默|淡淡|冷冷|静静|用力|狠狠|仔细|认真|快速|迅速)的[\u4e00-\u9fff]{1,2}"
+)
+V18_SIM_RE = re.compile(r"像是|仿佛|犹如|宛如|好似|像一只|像一把|像一头|像一块")
 QUOTE_RE = re.compile(r"[“「][^”」\n]{1,400}[”」]")
 SENT_SPLIT_RE = re.compile(r"[。！？!?]+")
-CLAUSE_SPLIT_RE = re.compile(r"[，。！？!?；：]+")
+CLAUSE_SPLIT_RE = re.compile(r"[，,。！？!?；：]+")
+
+# v18.0.0：103 份真实腾讯朱雀 PDF（294 段精确标签）5 折分组交叉验证校准的长度无关滑窗风险权重（0 外部依赖）
+V18_RISK_BIAS = -0.0785
+V18_RISK_WEIGHTS = {
+    "h650": (+0.2258, 8.7278, 0.6772),
+    "hit3_r": (-0.0770, 0.1613, 0.0502),
+    "ttr2": (+0.0198, 0.9010, 0.0344),
+    "ttr1": (+0.1049, 0.4967, 0.0480),
+    "s_std": (-0.2209, 17.5709, 5.9636),
+    "avg_c": (+0.0548, 10.7063, 1.9210),
+    "cm_sent": (-0.0123, 1.9384, 0.7193),
+    "de_k": (-0.2582, 34.2318, 9.9086),
+    "di_k": (+0.0358, 3.4960, 3.8357),
+    "shi_k": (-0.1772, 9.6155, 5.3913),
+    "you_k": (-0.1066, 5.3237, 3.5875),
+    "na_k": (+0.2979, 4.2206, 2.9426),
+    "narr_zhe_k": (+0.0359, 11.3624, 6.0049),
+    "narr_le_k": (-0.0800, 22.6716, 9.6452),
+    "dunhao_k": (+0.0186, 0.9770, 1.8925),
+    "dash_k": (+0.0347, 0.2118, 0.8813),
+    "sim_k": (+0.1381, 0.4442, 0.8480),
+    "cliche_k": (+0.1475, 1.1325, 2.8398),
+    "ershi_k": (+0.0385, 0.2247, 0.6986),
+}
+
+MODERN_PROFILES = frozenset({"scifi_system", "urban_realism", "comedy_meta", "mystery_fantasy", "romance_literary"})
+CLASSICAL_PROFILES = frozenset({"xianxia", "xuanhuan", "history_wuxia"})
 NON_ZH_RE = re.compile(r"[^\u4e00-\u9fff]")
 DIGIT_RE = re.compile(r"\d+")
 SOLO_ONO_RE = re.compile(r"^[嗡轰唰刷啪嗒咔哒咚嘭砰叮哗呼呵哈唉咦]{1,3}[！!。…—]*$")
@@ -293,12 +342,25 @@ _GENRE_HINTS = [
 ]
 
 _TAGS_650_RE = re.compile(
-    r"说道|笑道|问道|低声道|沉声道|点头道|摇头道|开口道|冷声道|淡淡道|叹了口气|点了点头|摇了摇头|皱了皱眉头|皱起了眉头|微微一愣|心中一动"
+    r"说道|笑道|问道|低声道|沉声道|点头道|摇头道|开口道|冷声道|叹了口气|点了点头|摇了摇头|皱了皱眉头|皱起了眉头|微微一愣|心中一动"
+)
+_TAGS_MODERN_RE = re.compile(
+    r"叹了口气|点了点头|点点头|摇了摇头|摇头|皱了皱眉|皱眉|顿了顿|笑了笑|低声说|轻声说|开口|回了一句|补了一句|应了一声|接话|插嘴|追问|嘀咕"
+)
+_MODERN_ARCHAIC_LEAK_RE = re.compile(
+    r"淡淡道|询问道|冷声道|沉声道|问道：|说道：|笑道：|开口说道|为何|此人|此时|方才|未曾|旋即|蓦然|已然|顷刻|不由分说"
 )
 _GLUE_650_RE = re.compile(
     r"但是|所以|可是|然后|而且|为了|竟然|居然|似乎|自然|并不|不会|真的|所有|一些|非常|"
-    r"并没有|还没有|没想到|有什么|为什么|这样的|的事情|的东西|的样子|这个时候|两个人|的时候|看到了|发现|听到|此时|这时"
+    r"还没有|没想到|有什么|为什么|这样的|的事情|的东西|的样子|这个时候|两个人|的时候|看到了|发现|听到|这时"
 )
+_CLICHE_STOP_2G = frozenset({
+    "微微", "眼底", "嘴角", "空气", "呼吸", "喉结", "沉默", "声音", "神色", "视线", "目光", "表情",
+    "动作", "时候", "东西", "事情", "没有", "已经", "开始", "一下", "起来", "出来", "进去", "过来",
+    "过去", "心里", "手里", "脸上", "眼里", "身上", "眉头", "指尖", "手指", "掌心", "脚步", "身影",
+    "片刻", "瞬间", "顿了", "轻声", "低声", "冷声", "淡淡", "缓缓", "轻轻", "慢慢", "忽然", "突然",
+    "竟然", "居然", "似乎", "仿佛", "好像", "其实", "不过", "但是", "可是", "所以", "因为", "虽然",
+})
 _LLM_TELLS_RE = re.compile(
     r"顺手把|顺手|嘴角|眼皮|心里头|手里头|这会儿|压根|愣是|摆明了|不偏不倚|一屁股|直打颤|腿肚子|嗓门"
 )
@@ -323,15 +385,48 @@ def detect_profile(text: str) -> str:
     return best_name if best_score >= 2 else "urban_realism"
 
 
-def measure_skeleton_650(text: str, char_count: int, profile_name: str = "urban_realism") -> dict:
-    """测量 650 部前 LLM 真人经典核心骨架、现代 LLM 伪口癖与过度精修失真雷达（v16）。"""
+def _calc_storyboard_chop(paras: list[str]) -> tuple[int, float]:
+    """检测连续单句 S+V+O 流水账分镜（103 份真实朱雀 PDF 验证的高危卡黄根因）。"""
+    if len(paras) < 6:
+        return 0, 0.0
+    max_streak = cur = 0
+    narr_tot = narr_chop = 0
+    for p in paras:
+        if "“" in p or "”" in p or "「" in p or "」" in p:
+            cur = 0
+            continue
+        narr_tot += 1
+        ends = len(re.findall(r"[。！？!?]", p))
+        if ends <= 1 and 14 <= len(p) <= 58:
+            narr_chop += 1
+            cur += 1
+            if cur > max_streak:
+                max_streak = cur
+        else:
+            cur = 0
+    return max_streak, round(narr_chop / max(1, narr_tot), 3)
+
+
+def measure_skeleton_650(text: str, char_count: int, profile_name: str = "urban_realism", paras: list[str] | None = None) -> dict:
+    """测量 650 部前 LLM 真人经典骨架、现代/古风双轨语域隔离与 V18 文笔审计（反不是而是/反分镜/反的得错用）。"""
     k = max(0.35, char_count / 1000.0)
-    tags_k = round(len(_TAGS_650_RE.findall(text)) / k, 1)
+    is_modern = profile_name in MODERN_PROFILES
+    tags_classical_k = round(len(_TAGS_650_RE.findall(text)) / k, 1)
+    tags_modern_k = round(len(_TAGS_MODERN_RE.findall(text)) / k, 1)
+    tags_k = round(max(tags_classical_k, tags_modern_k), 1) if is_modern else tags_classical_k
     glue_k = round(len(_GLUE_650_RE.findall(text)) / k, 1)
     tells_k = round(len(_LLM_TELLS_RE.findall(text)) / k, 1)
     le_end_k = round(len(_LE_END_RE.findall(text)) / k, 1)
     pad_bloat_k = round(len(_PAD_BLOAT_RE.findall(text)) / k, 1)
     archaic_k = round(len(_ARCHAIC_STIFF_RE.findall(text)) / k, 1)
+    modern_archaic_leaks = len(_MODERN_ARCHAIC_LEAK_RE.findall(text)) if is_modern else 0
+    ershi_hits = len(DUIOU_RE.findall(text))
+    outline_hits = len(OUTLINE_BUREAU_RE.findall(text))
+    de_slop_hits = len(DE_SLOP_RE.findall(text))
+    sents_raw = [s for s in SENT_SPLIT_RE.split(text) if len(s) >= 2]
+    max_commas = max((s.count("，") + s.count(",") for s in sents_raw), default=0)
+    chop_streak, chop_ratio = _calc_storyboard_chop(paras) if paras else (0, 0.0)
+
     dld_pct = round((text.count("的") + text.count("了") + text.count("地")) / max(1, char_count) * 100.0, 2)
     glitch_hits = sorted(set(_POLISH_GLITCH_RE.findall(text)))[:5]
     box_cnt = len(_BRACKET_BOX_RE.findall(text))
@@ -348,7 +443,7 @@ def measure_skeleton_650(text: str, char_count: int, profile_name: str = "urban_
         zhe = text.count("这")
         if zhe >= 22 and zhe / sk >= 16.5:
             spam.append(f"「这」过密({zhe / sk:.1f}/k)")
-    archaic_lim = 4.0 if profile_name in ("xianxia", "xuanhuan", "history_wuxia") else 2.5
+    archaic_lim = 4.0 if profile_name in CLASSICAL_PROFILES else 2.2
     overpolish_warns = []
     if char_count >= 400 and dld_pct < 3.6:
         overpolish_warns.append(f"电报体抽血(的/了/地={dld_pct}%<3.6%,疑过度删减自然虚词与主谓宾)")
@@ -356,9 +451,14 @@ def measure_skeleton_650(text: str, char_count: int, profile_name: str = "urban_
         overpolish_warns.append(f"垫字注水(之中/的时候等={pad_bloat_k}/k>4.5)")
     if archaic_k > archaic_lim:
         overpolish_warns.append(f"生硬文言腔(已然/触及内部等={archaic_k}/k>{archaic_lim})")
+    if is_modern and (modern_archaic_leaks >= 3 and modern_archaic_leaks / k >= 1.5):
+        overpolish_warns.append(f"现代题材误混古风腔(淡淡道/询问道/为何/此时等={modern_archaic_leaks}处)")
     if glitch_hits:
         overpolish_warns.append(f"润色病句/错字={glitch_hits}")
+    if de_slop_hits >= 2:
+        overpolish_warns.append(f"的地得误用({de_slop_hits}处,如微微的/慢慢的+动词)")
     return {
+        "register": "modern" if is_modern else "classical",
         "tags650_k": tags_k,
         "glue650_k": glue_k,
         "tells_k": tells_k,
@@ -366,6 +466,13 @@ def measure_skeleton_650(text: str, char_count: int, profile_name: str = "urban_
         "dld_pct": dld_pct,
         "pad_bloat_k": pad_bloat_k,
         "archaic_k": archaic_k,
+        "modern_archaic_leaks": modern_archaic_leaks,
+        "ershi_hits": ershi_hits,
+        "outline_hits": outline_hits,
+        "de_slop_hits": de_slop_hits,
+        "max_commas_in_sent": max_commas,
+        "chop_streak": chop_streak,
+        "chop_ratio": chop_ratio,
         "bracket_boxes": box_cnt,
         "crutch_spam": spam,
         "overpolish_warns": overpolish_warns,
@@ -383,13 +490,15 @@ def compare_with_orig(orig_text: str, pol_text: str) -> dict:
     miss_nums = [nm for nm in o_nums if nm not in p_clean]
     num_recall = round((len(o_nums) - len(miss_nums)) / max(1, len(o_nums)) * 100.0, 1) if o_nums else 100.0
 
-    # 2. High-frequency proper-noun/entity proxy (2~3 char non-common sequences appearing >=2 times in orig)
+    # 2. High-frequency proper-noun/entity proxy (filter out common AI clichés so natural rewrites aren't falsely flagged!)
     zh_segs = re.findall(r"[\u4e00-\u9fff]+", o_clean)
     cand_ents: Counter = Counter()
     for seg in zh_segs:
         for L in (3, 2):
             for i in range(len(seg) - L + 1):
                 w = seg[i : i + L]
+                if w in _CLICHE_STOP_2G:
+                    continue
                 if all(ch not in _COMMON_ZH for ch in w):
                     cand_ents[w] += 1
     top_ents = [w for w, c in cand_ents.most_common(18) if c >= 2]
@@ -534,6 +643,11 @@ def check_style_guards(paras):
             same_open.append(f"L{i+1}-L{i+3}「{h0}」")
     if same_open:
         warnings.append(f"连续同起手({len(same_open)}处): " + ", ".join(same_open[:3]))
+
+    # 5. v18 新增：连续单句 S+V+O 流水账分镜（103 份真实朱雀 PDF 验证的高危卡黄根因）
+    chop_streak, chop_ratio = _calc_storyboard_chop(paras)
+    if chop_streak >= 6:
+        warnings.append(f"连续单句分镜({chop_streak}行,单句占比{chop_ratio*100:.0f}%,易被朱雀判黄,请合并成有呼吸感的叙事段)")
 
     return warnings
 
@@ -700,29 +814,57 @@ def analyze_text(text: str, label: str = "<stdin>", profile_name: str = "auto", 
         w_xds = chunk.count("写的是")
         w_cat = len(CATALOG_TOKEN_RE.findall(chunk))
         w_cliche = len(SYSTEM_CLICHE_RE.findall(chunk))
-        # v14 双引擎：650部经典 LM 交叉熵 + 去镜头化指标 + Mini-Zhuque 窗口连续风险预测
-        w_narr = QUOTE_RE.sub("", chunk)
+        # v18.0.0 双引擎：650部经典 LM 交叉熵/3-gram命中率 + 103 份真实腾讯朱雀 PDF 5折校准长度无关滑窗风险预测
+        w_norm = chunk.replace(",", "，")
+        w_k = max(0.25, cn / 1000.0)
+        w_zh = NON_ZH_RE.sub("", w_norm)
+        w_nz = max(2, len(w_zh))
+        w_narr = QUOTE_RE.sub("", w_norm)
         w_nn = max(1, len(w_narr))
-        w_narr_zhe_k = w_narr.count("着") / w_nn * 1000.0
-        w_narr_shi_k = w_narr.count("是") / w_nn * 1000.0
-        w_narr_le_k = w_narr.count("了") / w_nn * 1000.0
-        w_drama_k = len(DRAMA_RE.findall(chunk)) / cn * 1000.0
-        w_micro_k = len(MICRO_ACT_RE.findall(w_narr)) / w_nn * 1000.0
-        w_cog_k = len(COG_RE.findall(chunk)) / cn * 1000.0
-        w_h650 = calc_lm_bits(chunk)
-        w_raw_risk = (
-            0.30 * max(0.0, (w_narr_zhe_k - 14.0) / 8.0)
-            + 0.25 * max(0.0, (w_drama_k - 6.0) / 10.0)
-            + 0.15 * max(0.0, (w_micro_k - 12.0) / 10.0)
-            + 0.25 * max(0.0, (w_h650 - 9.05) / 0.60)
-            + 0.25 * max(0.0, (w_avgp - 49.0) / 12.0)
-            + (0.0 if cn < 250 else 0.20 * max(0.0, (w_ttr - cfg["win_ttr_max"]) / 4.0))
-            + (0.0 if cn < 250 else 0.20 * max(0.0, (9.0 - w_narr_shi_k) / 6.0))
-            + (0.0 if cn < 250 else 0.15 * max(0.0, (10.0 - w_narr_le_k) / 8.0))
-            + (0.0 if cn < 250 else 0.15 * max(0.0, (4.0 - w_cog_k) / 3.0))
-            + 0.30 * max(0.0, (w_cliche - 1) / 2.0)
-        )
-        w_pred_aigc = 1.0 - math.exp(-w_raw_risk * 1.4)
+        w_kn = max(0.15, w_nn / 1000.0)
+        w_narr_zhe_k = w_narr.count("着") / w_kn
+        w_narr_le_k = w_narr.count("了") / w_kn
+        w_drama_k = len(DRAMA_RE.findall(w_norm)) / cn * 1000.0
+        w_h650, w_hit3_r = calc_lm_stats(w_norm)
+        w_ttr2 = len({w_zh[i : i + 2] for i in range(w_nz - 1)}) / (w_nz - 1)
+        w_ttr1 = (len(set(w_norm)) / cn) * ((cn / 500.0) ** 0.14)
+        w_s_std = statistics.pstdev(w_sents) if len(w_sents) >= 2 else 0.0
+        w_avg_c = (sum(w_clauses) / len(w_clauses)) if w_clauses else 10.0
+        w_cm_sent = w_norm.count("，") / max(1, len(w_sents))
+        w_cc = Counter(w_norm)
+        w_sim_k = len(V18_SIM_RE.findall(w_norm)) / w_k
+        w_cliche_blend_k = (w_cliche + len(DRAMA_RE.findall(w_norm)) * 0.4) / w_k
+        w_ershi_k = len(DUIOU_RE.findall(w_norm)) / w_k
+        w_feats = {
+            "h650": w_h650,
+            "hit3_r": w_hit3_r,
+            "ttr2": w_ttr2,
+            "ttr1": w_ttr1,
+            "s_std": w_s_std,
+            "avg_c": w_avg_c,
+            "cm_sent": w_cm_sent,
+            "de_k": w_cc["的"] / w_k,
+            "di_k": w_cc["地"] / w_k,
+            "shi_k": w_cc["是"] / w_k,
+            "you_k": w_cc["有"] / w_k,
+            "na_k": w_cc["那"] / w_k,
+            "narr_zhe_k": w_narr_zhe_k,
+            "narr_le_k": w_narr_le_k,
+            "dunhao_k": w_cc["、"] / w_k,
+            "dash_k": w_norm.count("——") / w_k,
+            "sim_k": w_sim_k,
+            "cliche_k": w_cliche_blend_k,
+            "ershi_k": w_ershi_k,
+        }
+        z_v18 = V18_RISK_BIAS
+        for fk, (fw, fm, fs) in V18_RISK_WEIGHTS.items():
+            z_v18 += fw * ((w_feats[fk] - fm) / fs)
+        if cn < 200:
+            # 短文本(<200字)统计分布不足以支撑滑窗回归，向安全基线衰减防误报
+            scale = cn / 200.0
+            z_v18 = scale * z_v18 + (1.0 - scale) * (-1.1)
+        z_v18 = max(-20.0, min(20.0, z_v18))
+        w_pred_aigc = 1.0 / (1.0 + math.exp(-z_v18))
         win_preds.append(w_pred_aigc)
         # v13 新增：300字子窗比喻扎堆检测（向后跨越200字防边界盲区，精准捕捉 test2 NO.3/NO.5 连续3句明喻）
         max_sim300 = 0
@@ -749,13 +891,15 @@ def analyze_text(text: str, label: str = "<stdin>", profile_name: str = "auto", 
                 w_flags.append(f"是断档({w_shi})")
             if w_cliche >= 2:
                 w_flags.append(f"AI套话扎堆({w_cliche})")
-            if max_sim300 >= 3:
+            if max_sim300 >= 4:
                 w_flags.append(f"比喻扎堆({max_sim300}/300字)")
             if w_narr_zhe_k > 22.0 and w_narr.count("着") >= 2:
                 w_flags.append(f"着过载({w_narr_zhe_k:.1f}/k)")
             if w_drama_k >= 14.0 and len(DRAMA_RE.findall(chunk)) >= 2:
                 w_flags.append(f"剧场词扎堆({w_drama_k:.1f}/k)")
-            if w_pred_aigc >= 0.45:
+            if w_ershi_k >= 3.0 and len(DUIOU_RE.findall(w_norm)) >= 2:
+                w_flags.append(f"不是而是过密({len(DUIOU_RE.findall(w_norm))}处)")
+            if cn >= 200 and w_pred_aigc >= 0.50:
                 w_flags.append(f"AI高风险(pred={w_pred_aigc:.2f},H650={w_h650:.2f})")
         else:
             if st == 0 and plens and plens[0] > 60:
@@ -862,7 +1006,7 @@ def analyze_text(text: str, label: str = "<stdin>", profile_name: str = "auto", 
             and digits_k <= 2.5
             and narr_excl_k <= max(2.5, cfg["narr_excl_max"])
         )
-        fast_style_warns = [w for w in style_warnings if w.startswith(("乒乓", "同句复读"))]
+        fast_style_warns = [w for w in style_warnings if w.startswith(("乒乓", "同句复读", "连续单句分镜", "连续同起手"))]
         ok_style = (len(fast_style_warns) == 0)
         all_pass = (ok_layout and ok_deep and ok_glue and ok_clean and ok_style and bad_win_cnt == 0)
     else:
@@ -981,16 +1125,22 @@ def analyze_text(text: str, label: str = "<stdin>", profile_name: str = "auto", 
         if forbid_hits: global_fails.append(f"毒词={forbid_hits[:4]}")
         if opener_hits: global_fails.append(f"起手={opener_hits[:3]}")
         if trope_hits: global_fails.append(f"渐隐={len(trope_hits)}")
-    sk650 = measure_skeleton_650(clean, n, profile_name)
+    sk650 = measure_skeleton_650(clean, n, profile_name, paras=paras)
     res["skeleton650"] = sk650
-    if sk650["tags650_k"] < 2.2:
+    if profile_name in CLASSICAL_PROFILES and sk650["tags650_k"] < 2.2:
         global_fails.append(f"650对话标签偏少={sk650['tags650_k']}/k<2.2")
-    if sk650["glue650_k"] < 6.8:
-        global_fails.append(f"650粘合词偏少={sk650['glue650_k']}/k<6.8")
-    if sk650["le_end_k"] > 4.2:
-        global_fails.append(f"句尾了。过密={sk650['le_end_k']}/k>4.2")
-    if sk650["tells_k"] > 4.2:
-        global_fails.append(f"现代LLM腔={sk650['tells_k']}/k>4.2")
+    if sk650["glue650_k"] < 6.2:
+        global_fails.append(f"650粘合词偏少={sk650['glue650_k']}/k<6.2")
+    if sk650["le_end_k"] > 4.5:
+        global_fails.append(f"句尾了。过密={sk650['le_end_k']}/k>4.5")
+    if sk650["tells_k"] > 4.5:
+        global_fails.append(f"现代LLM腔={sk650['tells_k']}/k>4.5")
+    if sk650["ershi_hits"] >= 3 or (n >= 600 and sk650["ershi_hits"] / max(0.5, k) >= 1.8):
+        global_fails.append(f"不是而是句式过密={sk650['ershi_hits']}处")
+    if sk650["outline_hits"] >= 2:
+        global_fails.append(f"公文大纲腔={sk650['outline_hits']}处")
+    if sk650["max_commas_in_sent"] >= 7:
+        global_fails.append(f"逗号长龙(单句{sk650['max_commas_in_sent']}个逗号)")
     if sk650["bracket_boxes"] >= 4:
         global_fails.append(f"连片【】框={sk650['bracket_boxes']}处>=4")
     if sk650["crutch_spam"]:
@@ -1004,9 +1154,9 @@ def analyze_text(text: str, label: str = "<stdin>", profile_name: str = "auto", 
 
     if not quiet:
         print("=" * 98)
-        mode_tag = "650部经典骨架快速体检" if mode == "fast" else "650部经典严格全检"
+        mode_tag = "v18.0.0 103篇朱雀校准快速体检" if mode == "fast" else "v18.0.0 严格全检"
         print(f"【通用网文去AI味体检 · {mode_tag}】 {filepath}  ({elapsed_ms:.1f}ms)")
-        print(f"  文风档案: [{profile_name}] {cfg['label']}")
+        print(f"  文风档案: [{profile_name} | 语域={sk650['register']}] {cfg['label']}")
         if is_short:
             print(f"  ⚠️ 短文本轻量模式: {res['short_text_note']}")
         print("=" * 98)
@@ -1025,10 +1175,11 @@ def analyze_text(text: str, label: str = "<stdin>", profile_name: str = "auto", 
 
         print("\n3. 【650部真人骨架与粘合语流】:")
         print(f"   - [的/地]: {de_k:.1f} / {di_k:.1f} ({list(cfg['de_k'])}) | [了]: {le_k:.1f}/k {list(cfg['le_k'])} | [是……的]: {shide_k:.1f}/k {list(cfg['shide_k'])}")
-        print(f"   - 650真书对话标签: {sk650['tags650_k']}/k [>=2.2] | 650粘合词: {sk650['glue650_k']}/k [>=6.8] | 现代LLM腔: {sk650['tells_k']}/k [<=4.2] | 句尾「了。」: {sk650['le_end_k']}/k [<=4.2]")
-        print(f"   - 流派笔癖词: {soft_k:.1f}/k [>={cfg['soft_k']}] | 逻辑连词: {logic_k:.1f}/k [>={cfg['logic_k']}] | 口癖刷分: {sk650['crutch_spam'] if sk650['crutch_spam'] else '无'}")
+        print(f"   - 对话标签({sk650['register']}): {sk650['tags650_k']}/k | 自然粘合词: {sk650['glue650_k']}/k [>=6.2] | 现代LLM腔: {sk650['tells_k']}/k [<=4.5] | 句尾「了。」: {sk650['le_end_k']}/k [<=4.5]")
+        print(f"   - v18 文笔审计: 不是而是={sk650['ershi_hits']} | 公文腔={sk650['outline_hits']} | 单句分镜连段={sk650['chop_streak']}行 | 单句最多逗号={sk650['max_commas_in_sent']} | 的地得误用={sk650['de_slop_hits']} | 现代古风混入={sk650['modern_archaic_leaks']}")
         print(f"   - 原作者保真守卫: 的/了/地={sk650['dld_pct']}% [>=3.6%] | 垫字注水={sk650['pad_bloat_k']}/k [<=4.5] | 文言腔={sk650['archaic_k']}/k | 过度失真告警: {sk650['overpolish_warns'] if sk650['overpolish_warns'] else '无'}")
-        print(f"   -> {'✅ 自然语流与 650 本书骨架饱满' if (ok_glue and sk650['tags650_k'] >= 2.2 and sk650['glue650_k'] >= 6.8 and not sk650['crutch_spam'] and not sk650['overpolish_warns']) else '❌ 语流或 650 本书骨架偏弱/存在过度精修告警'}")
+        tag_ok = True if profile_name in MODERN_PROFILES else (sk650["tags650_k"] >= 2.2)
+        print(f"   -> {'✅ 自然语流与文笔骨架饱满' if (ok_glue and tag_ok and sk650['glue650_k'] >= 6.2 and sk650['ershi_hits'] <= 2 and not sk650['crutch_spam'] and not sk650['overpolish_warns']) else '❌ 语流/文笔骨架偏弱或存在失真告警'}")
 
         print("\n4. 【去机器腔与人声红线】:")
         print(f"   - 引号人声(>=8字): {q_ratio:.1f}% [>={cfg['q_ratio']}%] | 叙述段感叹: {narr_excl_k:.1f}/k [<={cfg['narr_excl_max']}] | 叙述语气词: {narr_modal_k:.1f}/k [<=1.2]")
@@ -1036,12 +1187,12 @@ def analyze_text(text: str, label: str = "<stdin>", profile_name: str = "auto", 
         print(f"   - 排版: 【】={brackets} 分号={semicolons} 破折号={dashes} 顿号={dunhao_k:.1f}/k [<={cfg['dunhao_k']}] 独行拟声={solo_ono} 编号={num_list} 对偶={duiou} 数字={digits_k:.1f}/k")
         print(f"   -> {'✅ 机器腔已清空' if ok_clean else '❌ 存在机器腔或叙述感叹过多'}")
 
-        print("\n5. 【反小学生复读守卫】:")
+        print("\n5. 【反小学生复读与单句分镜守卫】:")
         if style_warnings:
             for w in style_warnings:
                 print(f"   - ⚠️ {w}")
         else:
-            print("   - ✅ 四项反小学生复读守卫全通过（无乒乓、无同句复读、无短距复读机、无连续同起手）")
+            print("   - ✅ 五项守卫全通过（无乒乓、无同句复读、无短距复读机、无连续同起手、无连续单句流水账分镜）")
 
         print(f"\n6. 【每 500 字滑窗局部雷达】({len(win_reports) - bad_win_cnt}/{len(win_reports)} 窗口安全):")
         for r in win_reports:
@@ -1109,33 +1260,42 @@ def collect_bad_snippets(filepath: str, bad_windows, max_lines: int = 32, max_wi
 
 
 def build_patch_prescription(r: dict) -> list:
-    """生成极短可执行修改处方（供单次微创修补直用）。"""
+    """生成极短可执行修改处方（v18：现代/古风双轨隔离 + 反不是而是 + 反单句分镜）。"""
     tips = []
     gf = " ".join(r.get("global_fails", []))
     sk = r.get("skeleton650") or {}
+    is_modern = r.get("profile") in MODERN_PROFILES
     if sk.get("overpolish_warns"):
-        tips.append("立即回修过度精修失真：恢复被砍掉的自然「的/了/这/那」与完整主谓宾/排比，删去「之中/的时候」注水垫字与「已然/触及内部」生硬文言")
-    if sk.get("tags650_k", 3) < 2.2:
-        tips.append("把「问了一句/提醒了一句/冷冷喝了一声」换成 650 本真书标签「说道：/笑道：/问道：/沉声道：/点头道：/皱了皱眉头」")
-    if sk.get("glue650_k", 8) < 6.8:
-        tips.append("自然融入 650 本高频粘合词「但是/所以/可是/并没有/没想到/这个时候/的样子/竟然/似乎」")
-    if sk.get("tells_k", 0) > 4.2 or sk.get("crutch_spam"):
+        tips.append("立即回修过度精修/语域失真：恢复自然「的/了/这/那」与完整主谓宾，现代题材清除「淡淡道/询问道/为何/此时」古风腔并修正「的/地」错用")
+    if sk.get("ershi_hits", 0) >= 2:
+        tips.append("大幅删改「不是…而是… / 并没有…而是… / 并非…而是… / 反而是」AI 对比转折腔，改用正面直叙或自然停顿表达")
+    if sk.get("outline_hits", 0) >= 1:
+        tips.append("洗掉公文大纲腔（首先…然后… / 表明了来意 / 进行了打包整理等），改为活人动作与对白推进")
+    if sk.get("chop_streak", 0) >= 6:
+        tips.append("打破连续单句流水账分镜：把连片「某人做了某事」单句自然揉合成长短错落、有呼吸感的叙事段，避免连续同人名打头")
+    if sk.get("max_commas_in_sent", 0) >= 7:
+        tips.append("拆解单句超过 6 个逗号的憋气长龙，用句号自然落地")
+    if not is_modern and sk.get("tags650_k", 3) < 2.2:
+        tips.append("古风/历史/仙侠题材自然换用经典对话标签「说道：/笑道：/问道：/沉声道：/点头道：/皱了皱眉头」")
+    if sk.get("glue650_k", 8) < 6.2:
+        tips.append("自然融入平实连接词「但是/所以/可是/没想到/这个时候/的样子/竟然/似乎」，切忌硬塞「并没有…而是…」")
+    if sk.get("tells_k", 0) > 4.5 or sk.get("crutch_spam"):
         tips.append("删减「顺手把/压根/愣是/心里头/这会儿/嘴角/眼皮」及重复过渡词")
-    if sk.get("le_end_k", 0) > 4.2:
+    if sk.get("le_end_k", 0) > 4.5:
         tips.append("压低句尾「……了。」密度，改用陈述/对白/「……的。」自然收句")
     if sk.get("bracket_boxes", 0) >= 4:
         tips.append("将连片【】系统框融进主角视角自然叙述，仅留 0~2 处极简提示")
     if "TTR=" in gf or "bi/tri=" in gf or "他她=" in gf:
-        tips.append("把报红行里的「他/她」换成具体人名，统一场景道具词，删掉生僻书面形容词")
+        tips.append("把报红行里生僻书面修饰词换回朴素精准动词，适度直呼人名与核心道具词（但勿连续 3 段同一人名打头）")
     if "的=" in gf or "是有=" in gf or "是的=" in gf or "笔癖=" in gf:
         tips.append("在报红行旁白自然补「的 / 是 / 有 / 是……的」及口语过渡（其实/不过/原本/倒是/多半）")
     if "段均=" in gf or "分句=" in gf:
-        tips.append("把超过70字的长段拆成两段，长逗号分句拆短到10~12字左右")
+        tips.append("把超过 80 字的砖墙段自然拆开，把过长定语分句拆顺，同时保住原稿生动比喻")
     if "着过载" in str(r.get("bad_windows", [])):
-        tips.append("把报红行里的「着」和「死死/猛地/浑身/哆嗦」改成干脆完成动作")
+        tips.append("把报红行里密集的「着」和「死死/猛地/浑身/哆嗦」改成干脆完成动作")
     if "AI套话" in str(r.get("bad_windows", [])) or "毒词=" in gf:
-        tips.append("删掉报红行里的AI毒词（不仅如此/与此同时等）与书面比喻，改成接地气白话")
-    return tips[:4]
+        tips.append("删掉报红行里的 AI 毒词（不仅如此/与此同时等）与廉价套话，保留原稿生动原创比喻")
+    return tips[:5]
 
 
 def _natural_sort_key(path_str: str):
@@ -1184,6 +1344,8 @@ def _build_compact_item(
     bad_ratio = (r["bad_win_cnt"] / r["total_win"]) if r["total_win"] else 0.0
     sk = r.get("skeleton650") or {}
     is_short = bool(r.get("short_text_mode"))
+    is_classical = r.get("profile") in CLASSICAL_PROFILES
+    low_risk_clean = (r["bad_win_cnt"] == 0 and r["avg_pred"] < 0.32)
     p0_fails = []
     if r["bad_win_cnt"] > 0:
         p0_fails.append(f"存在{r['bad_win_cnt']}个高风险滑窗")
@@ -1193,17 +1355,28 @@ def _build_compact_item(
         p0_fails.append(ow)
     if fid:
         for fw in fid.get("fidelity_warnings", []):
+            # 自适应好稿保真：若原文已属深绿低风险且无红窗，不强制报 4-gram 重合过高
+            if low_risk_clean and "重合过高" in fw:
+                continue
             p0_fails.append(fw)
-        if fid.get("overlap_4g", 0.0) > 0.48 and not any("重合过高" in w for w in p0_fails):
+        if not low_risk_clean and fid.get("overlap_4g", 0.0) > 0.48 and not any("重合过高" in w for w in p0_fails):
             p0_fails.append(f"4-gram重合偏高({fid['overlap_4g']:.2f}>0.48，脱壳偏浅，建议重排句式骨架)")
-    if not is_short and r["q_ratio"] >= 10.0 and sk.get("tags650_k", 0) < 1.8:
-        p0_fails.append(f"650对话标签偏少={sk['tags650_k']}/k<1.8")
-    if not is_short and sk.get("glue650_k", 0) < 5.5:
-        p0_fails.append(f"650粘合词偏少={sk['glue650_k']}/k<5.5")
+    if not is_short and is_classical and r["q_ratio"] >= 10.0 and sk.get("tags650_k", 0) < 1.8:
+        p0_fails.append(f"古风对话标签偏少={sk['tags650_k']}/k<1.8")
+    if not is_short and sk.get("glue650_k", 0) < 4.5:
+        p0_fails.append(f"自然粘合词偏少={sk['glue650_k']}/k<4.5")
     if not is_short and sk.get("le_end_k", 0) > 5.0:
         p0_fails.append(f"句尾了。过密={sk['le_end_k']}/k>5.0")
-    if sk.get("tells_k", 0) > 4.5 and (not is_short or sk.get("tells_k", 0) > 12.0):
-        p0_fails.append(f"现代LLM腔={sk['tells_k']}/k>4.5")
+    if sk.get("tells_k", 0) > 4.8 and (not is_short or sk.get("tells_k", 0) > 12.0):
+        p0_fails.append(f"现代LLM腔={sk['tells_k']}/k>4.8")
+    if not is_short and (sk.get("ershi_hits", 0) >= 3 or (r["n"] >= 600 and sk.get("ershi_hits", 0) / max(0.5, r["n"] / 1000.0) >= 1.8)):
+        p0_fails.append(f"不是而是句式过密={sk['ershi_hits']}处")
+    if not is_short and sk.get("outline_hits", 0) >= 2:
+        p0_fails.append(f"公文大纲腔={sk['outline_hits']}处")
+    if not is_short and sk.get("chop_streak", 0) >= 6:
+        p0_fails.append(f"连续单句分镜={sk['chop_streak']}行(>=6)")
+    if not is_short and sk.get("max_commas_in_sent", 0) >= 7:
+        p0_fails.append(f"逗号长龙(单句{sk['max_commas_in_sent']}个逗号)")
     if sk.get("bracket_boxes", 0) >= 4:
         p0_fails.append(f"连片【】框={sk['bracket_boxes']}处>=4")
     if sk.get("crutch_spam"):
@@ -1212,27 +1385,40 @@ def _build_compact_item(
         if gf.startswith(("毒词=", "起手=")):
             p0_fails.append(gf)
     for sw in r["style_warnings"]:
-        if sw.startswith(("乒乓", "同句复读")):
+        if sw.startswith(("乒乓", "同句复读", "连续同起手")):
             p0_fails.append(sw)
 
-    skip_prefix = ("650对话标签", "650粘合词", "句尾了。", "现代LLM腔", "连片【】", "口癖刷分", "电报体", "垫字", "生硬文言", "润色病句")
+    skip_prefix = (
+        "650对话标签", "古风对话标签", "650粘合词", "自然粘合词", "句尾了。", "现代LLM腔",
+        "连片【】", "口癖刷分", "电报体", "垫字", "生硬文言", "现代题材误混古风腔",
+        "润色病句", "的地得误用", "不是而是", "公文大纲腔", "连续单句分镜", "逗号长龙",
+    )
     p1_deep_tips = [] if is_short else [gf for gf in r["global_fails"] if gf not in p0_fails and not gf.startswith(skip_prefix)]
     p0_pass = len(p0_fails) == 0
 
     if p0_pass:
         triage = "PASS"
+        adaptive_mode = "PRESERVE_LIGHT"
+    elif r["bad_win_cnt"] == 0 and r["avg_pred"] < 0.35 and len(p0_fails) <= 3:
+        triage = "LOCAL_EDIT"
+        adaptive_mode = "PRESERVE_LIGHT"
     elif r["bad_win_cnt"] == 0 or (bad_ratio <= 0.35 and len(p0_fails) <= 4):
         triage = "LOCAL_EDIT"
+        adaptive_mode = "LOCAL_POLISH"
     else:
         triage = "FULL_REWRITE"
+        adaptive_mode = "DEEP_REWRITE"
 
     out_c = {
         "file": filepath,
+        "version": "18.0.0",
         "p0_pass": p0_pass,
         "strict_all_pass": r["all_pass"],
         "profile": r["profile"],
+        "register": sk.get("register", "modern"),
         "mode": mode,
         "triage": triage,
+        "adaptive_mode": adaptive_mode,
         "ms": r["elapsed_ms"],
         "chars": r["n"],
         "avg_p": r["avg_p"],

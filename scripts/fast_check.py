@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """
-极速一体化去 AI 味分诊 / 无损清洗 / 原稿保真核对引擎（v17，零第三方依赖，~15ms）。
+极速一体化去 AI 味分诊 / 无损清洗 / 原稿保真核对引擎（v18.0.0 · 103 份真实朱雀校准版，零第三方依赖，~15ms）。
 专为通用 Agent 3~4 步一次到位流水线打造：
-  - 单条命令同时完成：无损排版清洗（--clean-in-place）+ 650 本书双引擎体检
+  - 单条命令同时完成：无损排版清洗（--clean-in-place）+ 103 篇真实朱雀校准双引擎体检
+    + 现代/古风双轨语域隔离 + 反「不是…而是…」与连续单句分镜审计 + 自适应好稿轻保提示
     + 自动内联对应题材样例（--with-fewshot，省去额外读文件轮次）
     + 一次提取全部报红窗口（最多 6 窗 / 32 行，省去逐窗拉扯）
-    + 原稿字数/数字/专名/4-gram脱壳深度核对（--orig）
+    + 原稿字数/数字/真专名/4-gram脱壳深度核对（--orig）
     + P0/P1 分层门禁（告别 16 条细碎阈值互相打架的空转循环）。
 """
 from __future__ import annotations
@@ -60,7 +61,7 @@ def collect_all_bad_snippets(filepath: str, bad_windows: list, max_lines: int = 
 
 def main() -> None:
     configure_stdio_utf8()
-    ap = argparse.ArgumentParser(description="极速一体化去 AI 味清洗 + 分诊 + 原稿保真核对（v17）")
+    ap = argparse.ArgumentParser(description="极速一体化去 AI 味清洗 + 分诊 + 原稿保真核对（v18.0.0）")
     ap.add_argument("path", help="待检章节文件路径，传 - 表示从标准输入读取")
     ap.add_argument("--profile", default="auto", help="题材档案（默认 auto 自动识别）")
     ap.add_argument("--orig", help="可选：未精修原稿路径，同步核对字数/数字/专名留存率与 4-gram 脱壳深度")
@@ -142,88 +143,17 @@ def main() -> None:
             print(json.dumps({"error": f"原稿读取失败: {args.orig} ({e})"}, ensure_ascii=False))
             sys.exit(1)
 
-    bad_ratio = (r["bad_win_cnt"] / r["total_win"]) if r["total_win"] else 0.0
-    sk = r.get("skeleton650") or {}
-    is_short = bool(r.get("short_text_mode"))
-
-    p0_fails: list[str] = []
-    if r["bad_win_cnt"] > 0:
-        p0_fails.append(f"存在{r['bad_win_cnt']}个高风险滑窗")
-    for ow in sk.get("overpolish_warns", []):
-        if is_short and ow.startswith("电报体"):
-            continue
-        p0_fails.append(ow)
-    if fid:
-        for fw in fid.get("fidelity_warnings", []):
-            p0_fails.append(fw)
-        if fid.get("overlap_4g", 0.0) > 0.48 and not any("重合过高" in w for w in p0_fails):
-            p0_fails.append(f"4-gram重合偏高({fid['overlap_4g']:.2f}>0.48，脱壳偏浅，请重排句式骨架)")
-    if not is_short and r["q_ratio"] >= 10.0 and sk.get("tags650_k", 0) < 1.8:
-        p0_fails.append(f"650对话标签偏少={sk['tags650_k']}/k<1.8")
-    if not is_short and sk.get("glue650_k", 0) < 5.5:
-        p0_fails.append(f"650粘合词偏少={sk['glue650_k']}/k<5.5")
-    if not is_short and sk.get("le_end_k", 0) > 5.0:
-        p0_fails.append(f"句尾了。过密={sk['le_end_k']}/k>5.0")
-    if sk.get("tells_k", 0) > 4.5 and (not is_short or sk.get("tells_k", 0) > 12.0):
-        p0_fails.append(f"现代LLM腔={sk['tells_k']}/k>4.5")
-    if sk.get("bracket_boxes", 0) >= 4:
-        p0_fails.append(f"连片【】框={sk['bracket_boxes']}处>=4")
-    if sk.get("crutch_spam"):
-        p0_fails.append(f"口癖刷分={sk['crutch_spam']}")
-    for gf in r["global_fails"]:
-        if gf.startswith(("毒词=", "起手=")):
-            p0_fails.append(gf)
-    for sw in r["style_warnings"]:
-        if sw.startswith(("乒乓", "同句复读")):
-            p0_fails.append(sw)
-
-    skip_prefix = ("650对话标签", "650粘合词", "句尾了。", "现代LLM腔", "连片【】", "口癖刷分", "电报体", "垫字", "生硬文言", "润色病句")
-    p1_deep_tips = [] if is_short else [gf for gf in r["global_fails"] if gf not in p0_fails and not gf.startswith(skip_prefix)]
-    p0_pass = len(p0_fails) == 0
-
-    if p0_pass:
-        triage = "PASS"
-    elif r["bad_win_cnt"] == 0 or (bad_ratio <= 0.35 and len(p0_fails) <= 4):
-        triage = "LOCAL_EDIT"
-    else:
-        triage = "FULL_REWRITE"
-
-    out = {
-        "p0_pass": p0_pass,
-        "strict_all_pass": r["all_pass"],
-        "profile": r["profile"],
-        "triage": triage,
-        "ms": r["elapsed_ms"],
-        "chars": r["n"],
-        "avg_p": r["avg_p"],
-        "ttr": r["ttr"],
-        "q_ratio": r["q_ratio"],
-        "avg_pred": r["avg_pred"],
-        "max_pred": r["max_pred"],
-        "safe_win": f"{r['total_win'] - r['bad_win_cnt']}/{r['total_win']}",
-        "skeleton650": sk,
-        "p0_fails": p0_fails,
-        "p1_deep_tips": p1_deep_tips[:6],
-        "style_warnings": r["style_warnings"],
-        "bad_windows": sorted(r["bad_windows"], key=lambda x: x.get("pred", 0), reverse=True)[:6],
-    }
-    if r.get("source_encoding"):
-        out["source_encoding"] = r["source_encoding"]
-    if is_short:
-        out["short_text_mode"] = True
-        out["short_text_note"] = r.get("short_text_note", "")
-    if args.clean_in_place:
-        out["cleaned_changes"] = cleaned_changes
-    if fid is not None:
-        out["fidelity"] = fid
-    if not p0_pass or p1_deep_tips:
-        out["prescription"] = caa.build_patch_prescription(r)
-    if args.with_snippets and r["bad_windows"]:
-        out["snippets"] = collect_all_bad_snippets(args.path, r["bad_windows"])
-    if args.with_fewshot and triage == "FULL_REWRITE":
-        fs = load_genre_fewshot(r["profile"])
-        if fs:
-            out["fewshot"] = fs
+    out = caa._build_compact_item(
+        r,
+        args.path,
+        "fast",
+        cleaned_changes=cleaned_changes if args.clean_in_place else None,
+        fid=fid,
+        with_snippets=args.with_snippets,
+        with_fewshot=args.with_fewshot,
+    )
+    out.pop("file", None)
+    out.pop("mode", None)
     print(json.dumps(out, ensure_ascii=False))
 
 
